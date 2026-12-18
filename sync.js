@@ -308,7 +308,12 @@ async function pickDate(page, btn, isoDay, which) {
   await page.keyboard.press('Escape').catch(() => { }); await sleep(300);
 }
 async function setDates(page, o, from, to) {
-  const b = await dateButtons(page);
+  let b = await dateButtons(page);
+  for (let i = 0; i < 15 && !b; i++) { await sleep(2000); b = await dateButtons(page); } // slow outlets: wait up to ~30 s for the form to draw
+  if (!b) {
+    const seen = await page.evaluate(() => [...document.querySelectorAll('button, input, span')].map(e => (e.value || e.innerText || '').trim()).filter(t => /\d{1,4}[\/\-. ]\w{1,3}[\/\-. ]\d{2,4}/.test(t)).slice(0, 8)).catch(() => []);
+    log('  date-like text on the page: ' + (seen.length ? seen.join(' | ') : 'none'));
+  }
   if (!b) { await dumpHtml(page, `${o.key}-options`); throw new Error('Report options: could not find the two date boxes'); }
   await pickDate(page, b[0], from, 'from');
   let b2 = await dateButtons(page); await pickDate(page, (b2 || b)[1], to, 'to');
