@@ -1,0 +1,283 @@
+// Kozi · iPOS247 → Firebase sync. Runs on GitHub Actions (free), never on Firebase (stays on the Spark plan).
+// For each outlet: log in → ☰ → MANAGER → Reports → "Cashier Sales Detail" → set dates and outlet → tick the sections →
+// Report → Save ▾ → Microsoft Excel File → read the file by label text → log out.  Two pulls per outlet:
+//   1) 1st of the month → business date (month to date)   2) business date only (today's figure)
+// Business date: runs before 06:00 Nairobi count the previous day; the 03:00 run is final and marks the day "closed".
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const { chromium } = require('playwright');
+const { parse } = require('./parse');
+
+const ENV = process.env;
+const URL = ENV.IPOS_URL || 'https://app.ipos247.com';
+const DRY = /^(1|true|yes)$/i.test(ENV.DRY_RUN || '');
+const RUN_TYPE = ENV.RUN_TYPE || 'scheduled';
+const ONLY = (ENV.ONLY_OUTLET || 'both').toUpperCase();
+const DEBUG_DIR = path.join(__dirname, 'debug');
+fs.mkdirSync(DEBUG_DIR, { recursive: true });
+
+const OUTLETS = [
+  { key: 'JKIA', user: ENV.IPOS_JKIA_USER, pass: ENV.IPOS_JKIA_PASS, code: ENV.IPOS_JKIA_CODE, outlet: ENV.IPOS_JKIA_OUTLET || 'Kozi Suites', salesCol: 'C', coversCol: 'O' },
+  { key: 'WILSON', user: ENV.IPOS_WILSON_USER, pass: ENV.IPOS_WILSON_PASS, code: ENV.IPOS_WILSON_CODE, outlet: ENV.IPOS_WILSON_OUTLET || 'Kozi Wilson', salesCol: 'G', coversCol: 'P' },
+].filter(o => ONLY === 'BOTH' || o.key === ONLY);
+
+// ---------------------------------------------------------------- dates in Africa/Nairobi (UTC+3, no daylight saving)
+const NBO = 3 * 3600e3;
+const nbo = ms => new Date(ms + NBO);
+const iso = d => d.toISOString().slice(0, 10);
+function businessDay(now = Date.now()) {
+  const n = nbo(now), early = n.getUTCHours() < 6;
+  const d = early ? nbo(now - 864e5) : n;
+  const day = iso(d), first = day.slice(0, 8) + '01';
+  return { day, first, month: day.slice(0, 7), closed: early, nairobi: n.toISOString().slice(0, 16).replace('T', ' ') };
+}
+const serial = isoDay => Math.round(Date.parse(isoDay + 'T00:00:00Z') / 864e5) + 25569; // Excel day number
+const fmt = (isoDay, f) => { const [y, m, d] = isoDay.split('-'); const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  return f.replace('yyyy', y).replace('MMM', MON[+m - 1]).replace('MM', m).replace('dd', d); };
+const DATE_FMT = ENV.IPOS_DATE_FORMAT || 'dd/MM/yyyy';
+
+// ---------------------------------------------------------------- small helpers
+const log = (...a) => console.log(`[${nbo(Date.now()).toISOString().slice(11, 19)}]`, ...a);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+let shotN = 0;
+async function shot(page, name) { try { await page.screenshot({ path: path.join(DEBUG_DIR, `${String(++shotN).padStart(2, '0')}-${name}.png`), fullPage: true }); } catch (e) { } }
+async function dumpHtml(page, name) { try { fs.writeFileSync(path.join(DEBUG_DIR, `${String(++shotN).padStart(2, '0')}-${name}.html`), await page.content()); } catch (e) { } }
+const frames = page => [page.mainFrame(), ...page.frames().filter(f => f !== page.mainFrame())];
+async function firstVisible(page, makers, timeout = 15000) { // try many ways to find an element, in every frame, until one is visible
+  const end = Date.now() + timeout;
+  while (Date.now() < end) {
+    for (const f of frames(page)) for (const mk of makers) {
+      try { const loc = mk(f).first(); if (await loc.isVisible({ timeout: 200 })) return loc; } catch (e) { }
+    }
+    await sleep(400);
+  }
+  return null;
+}
+async function clickText(page, re, what, timeout = 15000) {
+  const loc = await firstVisible(page, [f => f.getByRole('link', { name: re }), f => f.getByRole('button', { name: re }), f => f.getByRole('menuitem', { name: re }), f => f.getByText(re)], timeout);
+  if (!loc) throw new Error(`Could not find "${what}" on the page`);
+  await loc.click(); log('clicked', what); await sleep(1200);
+}
+
+// ---------------------------------------------------------------- iPOS steps
+async function login(page, o) {
+  await page.goto(URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+  await sleep(2000); await shot(page, `${o.key}-login-page`);
+  const user = await firstVisible(page, [f => f.getByLabel(/user\s*name/i), f => f.getByPlaceholder(/user/i), f => f.locator('input[name*=user i], input[id*=user i]'), f => f.locator('input[type=text]')]);
+  const pass = await firstVisible(page, [f => f.getByLabel(/password/i), f => f.locator('input[type=password]')]);
+  const code = await firstVisible(page, [f => f.getByLabel(/restaurant\s*code|code/i), f => f.getByPlaceholder(/code/i), f => f.locator('input[name*=code i], input[id*=code i], input[name*=rest i], input[id*=rest i]')]);
+  if (!user || !pass || !code) throw new Error('Login page: could not find the User Name / Password / Restaurant Code boxes');
+  await user.fill(o.user); await pass.fill(o.pass); await code.fill(o.code);
+  const btn = await firstVisible(page, [f => f.getByRole('button', { name: /log\s*in|sign\s*in|submit|continue/i }), f => f.locator('button[type=submit], input[type=submit]')], 5000);
+  if (btn) await btn.click(); else await pass.press('Enter');
+  await sleep(5000);
+  if (await pass.isVisible().catch(() => false)) { await shot(page, `${o.key}-login-failed`); throw new Error('Login did not go through (wrong user name, password or restaurant code?)'); }
+  log(o.key, 'logged in');
+}
+let reportUrl = '';
+async function openReport(page, o) {
+  if (reportUrl) { await page.goto(reportUrl, { waitUntil: 'domcontentloaded' }); await sleep(3000); if (await findDates(page, 3000)) return; }
+  const before = page.url();
+  const burger = await firstVisible(page, [f => f.getByRole('button', { name: /menu|navigation|toggle/i }), f => f.locator('[class*=hamburger], [class*=menu-toggle], .navbar-toggler, [class*=sidebar-toggle], i.fa-bars, .fa-bars, [aria-label*=menu i]'), f => f.getByText('☰')], 10000);
+  if (burger) { await burger.click(); await sleep(1200); }
+  await shot(page, `${o.key}-menu`);
+  await clickText(page, /^\s*manager\s*$/i, 'MANAGER');
+  await clickText(page, /^\s*reports?\s*$/i, 'Reports');
+  await shot(page, `${o.key}-reports`);
+  await clickText(page, /cashier\s*sales\s*detail/i, 'Cashier Sales Detail', 20000);
+  await sleep(2500); await shot(page, `${o.key}-report-options`);
+  if (page.url() !== before) { reportUrl = page.url(); log('report page:', reportUrl); }
+}
+async function findDates(page, timeout = 10000) { // the From / To date boxes
+  const end = Date.now() + timeout;
+  while (Date.now() < end) {
+    for (const f of frames(page)) {
+      const idx = await f.evaluate(() => {
+        const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== 'hidden'; };
+        const lab = e => { let t = (e.labels && e.labels[0] && e.labels[0].innerText) || e.placeholder || e.name || e.id || '';
+          let p = e.parentElement; for (let k = 0; k < 3 && p && t.length < 2; k++, p = p.parentElement) t = p.innerText || '';
+          const prev = e.closest('td, div') && e.closest('td, div').previousElementSibling; return (t + ' ' + (prev ? prev.innerText : '')).toLowerCase(); };
+        const ins = [...document.querySelectorAll('input')].filter(e => vis(e) && !/checkbox|radio|hidden|button|submit/.test(e.type));
+        const from = ins.findIndex(e => /from|start/.test(lab(e)) || /date/.test(e.type) || /date/i.test(e.name + e.id + e.className));
+        const to = ins.findIndex((e, i) => i > from && (/\bto\b|end/.test(lab(e)) || /date/.test(e.type) || /date/i.test(e.name + e.id + e.className)));
+        ins.forEach((e, i) => e.setAttribute('data-kz', String(i)));
+        return from >= 0 && to >= 0 ? [from, to] : null;
+      }).catch(() => null);
+      if (idx) return { f, from: f.locator(`input[data-kz="${idx[0]}"]`), to: f.locator(`input[data-kz="${idx[1]}"]`) };
+    }
+    await sleep(500);
+  }
+  return null;
+}
+async function setDate(loc, isoDay) {
+  const type = await loc.getAttribute('type');
+  if (type === 'date') { await loc.fill(isoDay); return; }
+  const text = fmt(isoDay, DATE_FMT);
+  await loc.click({ clickCount: 3 }); await loc.press('Control+A').catch(() => { }); await loc.fill('').catch(() => { });
+  await loc.type(text, { delay: 40 }); await loc.press('Tab').catch(() => { }); await loc.page().keyboard.press('Escape').catch(() => { });
+  const got = await loc.inputValue().catch(() => '');
+  if (!got.includes(text.slice(0, 2))) log(`  note: date box shows "${got}" after typing "${text}"`);
+}
+const TICK = ['Category', 'Sub Category', 'Menu item', 'Tax', 'Extra charge', 'Discount', 'Payment', 'Business Source', 'Waiter Wise Sales', 'User Wise Sales'];
+const UNTICK = ['Order type', 'Show Taxable value of Sales', 'Include No Charge', 'Expense/Income Voucher'];
+async function setTick(page, label, on) {
+  for (const f of frames(page)) {
+    const ok = await f.evaluate(([label, on]) => {
+      const norm = s => (s || '').replace(/\s+/g, ' ').trim().toLowerCase(), want = norm(label);
+      const boxes = [...document.querySelectorAll('input[type=checkbox]')];
+      const text = b => norm((b.labels && b.labels[0] && b.labels[0].innerText) || (b.parentElement && b.parentElement.innerText) || (b.nextSibling && b.nextSibling.textContent) || (b.nextElementSibling && b.nextElementSibling.innerText));
+      const b = boxes.find(x => text(x) === want) || boxes.find(x => text(x).startsWith(want));
+      if (!b) return null;
+      if (b.checked !== on) b.click();
+      return b.checked === on;
+    }, [label, on]).catch(() => null);
+    if (ok !== null) { if (!ok) log(`  note: could not set "${label}"`); return ok; }
+  }
+  log(`  note: no tick box called "${label}"`); return false;
+}
+async function setOutlet(page, name) {
+  for (const f of frames(page)) {
+    const done = await f.evaluate(name => {
+      const n = s => (s || '').toLowerCase().replace(/\s+/g, ' ').trim();
+      for (const s of document.querySelectorAll('select')) { const o = [...s.options].find(o => n(o.text).includes(n(name))); if (o) { s.value = o.value; s.dispatchEvent(new Event('change', { bubbles: true })); return o.text; } }
+      return null;
+    }, name).catch(() => null);
+    if (done) { log('  outlet:', done); return; }
+  }
+  // a custom drop-down: open the Outlet box and pick the option
+  const box = await firstVisible(page, [f => f.getByLabel(/outlet/i), f => f.getByText(/^\s*outlet\s*:?\s*$/i)], 4000);
+  if (box) { await box.click(); await sleep(800); const opt = await firstVisible(page, [f => f.getByRole('option', { name: new RegExp(name, 'i') }), f => f.getByText(new RegExp('^\\s*' + name + '\\s*$', 'i'))], 4000); if (opt) { await opt.click(); log('  outlet:', name); return; } }
+  log(`  note: outlet "${name}" not found: leaving the outlet box as it is`);
+}
+async function exportExcel(page, o, label) {
+  const ctx = page.context();
+  const popup = ctx.waitForEvent('page', { timeout: 15000 }).catch(() => null);
+  await clickText(page, /^\s*report\s*$/i, 'Report button');
+  const pop = await popup; const view = pop || page; if (pop) await pop.waitForLoadState('domcontentloaded').catch(() => { });
+  await sleep(6000); await shot(view, `${o.key}-${label}-viewer`);
+  const save = await firstVisible(view, [f => f.getByRole('button', { name: /^\s*save/i }), f => f.getByTitle(/^save/i), f => f.getByText(/^\s*save\s*▾?\s*$/i), f => f.locator('[title*=Save i], [aria-label*=Save i]')], 30000);
+  if (!save) { await dumpHtml(view, `${o.key}-${label}-viewer`); throw new Error('Report viewer: could not find the Save button'); }
+  await save.click(); await sleep(1200); await shot(view, `${o.key}-${label}-save-menu`);
+  const dl = view.waitForEvent('download', { timeout: 60000 });
+  const xls = await firstVisible(view, [f => f.getByText(/microsoft\s*excel\s*file/i), f => f.getByRole('menuitem', { name: /excel/i }), f => f.getByText(/^\s*excel/i)], 10000);
+  if (!xls) throw new Error('Report viewer: no "Microsoft Excel File" in the Save menu');
+  await xls.click(); await sleep(1500);
+  const okBtn = await firstVisible(view, [f => f.getByRole('button', { name: /^\s*(ok|export|save|download)\s*$/i })], 4000); // an export-options dialog, if there is one
+  if (okBtn) { await okBtn.click(); log('  confirmed export options'); }
+  const d = await dl; const file = path.join(DEBUG_DIR, `${o.key}-${label}.${(d.suggestedFilename().split('.').pop() || 'xlsx')}`);
+  await d.saveAs(file); log('  downloaded', path.basename(file));
+  if (pop) await pop.close().catch(() => { });
+  return fs.readFileSync(file);
+}
+async function runReport(page, o, from, to, label) {
+  await openReport(page, o);
+  const dates = await findDates(page); if (!dates) { await dumpHtml(page, `${o.key}-options`); throw new Error('Report options: could not find the date boxes'); }
+  await setDate(dates.from, from); await setDate(dates.to, to);
+  await setOutlet(page, o.outlet);
+  for (const t of TICK) await setTick(page, t, true);
+  for (const t of UNTICK) await setTick(page, t, false);
+  await shot(page, `${o.key}-${label}-options-set`);
+  const buf = await exportExcel(page, o, label);
+  const r = parse(buf, m => log('  ' + m));
+  r.notes.forEach(n => log('  ' + n));
+  return r;
+}
+async function logout(page) {
+  try {
+    const b = await firstVisible(page, [f => f.getByRole('link', { name: /log\s*out|sign\s*out/i }), f => f.getByRole('button', { name: /log\s*out|sign\s*out/i }), f => f.getByText(/^\s*(log\s*out|logout|sign\s*out)\s*$/i)], 4000);
+    if (!b) { const burger = await firstVisible(page, [f => f.locator('[class*=hamburger], .navbar-toggler, i.fa-bars, [aria-label*=menu i]')], 3000); if (burger) { await burger.click(); await sleep(800); } }
+    const b2 = b || await firstVisible(page, [f => f.getByText(/^\s*(log\s*out|logout|sign\s*out)\s*$/i)], 4000);
+    if (b2) { await b2.click(); await sleep(1500); log('  logged out'); }
+  } catch (e) { log('  logout skipped:', e.message); }
+}
+
+// ---------------------------------------------------------------- Firestore
+let db = null, admin = null;
+function fire() {
+  if (DRY || db) return db;
+  admin = require('firebase-admin');
+  const sa = JSON.parse(ENV.FIREBASE_SERVICE_ACCOUNT || '{}');
+  if (!sa.project_id) throw new Error('The FIREBASE_SERVICE_ACCOUNT secret is missing or not the JSON key');
+  admin.initializeApp({ credential: admin.credential.cert(sa) });
+  db = admin.firestore(); return db;
+}
+const SALES_SHEET = { idx: 7, name: 'SALES & OCCUPANCY' }, COVERS_SHEET = { idx: 1, name: 'CURRENT VS EXPECTED' }; // sheet positions in the board (new sheets are only ever added at the end)
+const ROW0 = 5, SER0 = 46235; // row 5 = 1 Aug 2026 on both sheets
+async function putCell(sheet, col, row, value, outlet) {
+  const id = `s${sheet.idx}_b${Math.floor((row - 1) / 25)}`, a = col + row, ref = db.doc('cells/' + id);
+  const snap = await ref.get(); const cur = snap.exists && snap.data().c && snap.data().c[a];
+  if (cur && cur.k === 'n' && Math.abs(cur.v - value) < 0.005) return false;
+  const now = Date.now();
+  await ref.set({ sheet: sheet.name, c: { [a]: { k: 'n', v: value, by: 'ipos-sync', at: now } } }, { merge: true });
+  const day = 'd' + iso(new Date(now + NBO)).replace(/-/g, '');
+  await db.doc('log/' + day).set({ day, e: { [now.toString(36) + Math.random().toString(36).slice(2, 7)]: { s: sheet.idx, a, sh: sheet.name, o: cur ? { k: cur.k, v: cur.v } : { k: 'o', v: null }, n: { k: 'n', v: value }, by: 'ipos-sync (' + outlet + ')', at: now } } }, { merge: true });
+  return true;
+}
+async function save(o, bd, mtd, today) {
+  const at = admin.firestore.FieldValue.serverTimestamp();
+  const pick = r => ({ sales: r.sales, covers: r.covers, spc: r.spc, waiters: r.waiters, frontOffice: r.frontOffice || null });
+  await db.doc(`ipos/${o.key}_MTD_${bd.month}`).set({ outlet: o.key, kind: 'mtd', month: bd.month, from: bd.first, to: bd.day, ...pick(mtd), pulledAt: at, runType: RUN_TYPE, status: bd.closed ? 'closed' : 'live' });
+  await db.doc(`ipos/${o.key}_${bd.day}`).set({ outlet: o.key, kind: 'day', month: bd.month, date: bd.day, ...pick(today), pulledAt: at, runType: RUN_TYPE, status: bd.closed ? 'closed' : 'live' });
+  const row = ROW0 + serial(bd.day) - SER0;
+  if (row >= 5 && row <= 522) {
+    const a = await putCell(SALES_SHEET, o.salesCol, row, today.sales, o.key);
+    const b = today.covers != null ? await putCell(COVERS_SHEET, o.coversCol, row, today.covers, o.key) : false;
+    log(`  board: SALES & OCCUPANCY ${o.salesCol}${row} ${a ? 'updated' : 'unchanged'} · CURRENT VS EXPECTED ${o.coversCol}${row} ${b ? 'updated' : 'unchanged'}`);
+  } else log(`  board: ${bd.day} is outside the board's date rows (1 Aug 2026 – 31 Dec 2027): figures kept in ipos/ only`);
+}
+async function record(o, bd, ok, err, extra = {}) {
+  if (DRY) return;
+  const at = admin.firestore.FieldValue.serverTimestamp(), now = admin.firestore.Timestamp.now();
+  await db.collection('ipos_runs').add({ at, outlet: o.key, ok, error: err ? String(err).slice(0, 500) : '', runType: RUN_TYPE, date: bd.day, ...extra });
+  const m = ok ? { lastOk: now, lastDate: bd.day, sales: extra.sales ?? null, covers: extra.covers ?? null } : { lastFail: now, lastError: String(err).slice(0, 300) };
+  await db.doc('meta/ipos').set({ [o.key]: m, lastRunAt: now, lastRunType: RUN_TYPE }, { merge: true });
+}
+
+// ---------------------------------------------------------------- main
+async function pullOutlet(browser, o, bd) {
+  const ctx = await browser.newContext({ acceptDownloads: true, viewport: { width: 1440, height: 900 }, timezoneId: 'Africa/Nairobi', locale: 'en-GB' });
+  const page = await ctx.newPage(); page.setDefaultTimeout(30000);
+  try {
+    await login(page, o);
+    log(`${o.key}: pull 1 · month to date ${bd.first} → ${bd.day}`);
+    const mtd = await runReport(page, o, bd.first, bd.day, 'mtd');
+    log(`${o.key}: pull 2 · business date ${bd.day}`);
+    const today = await runReport(page, o, bd.day, bd.day, 'day');
+    await logout(page);
+    return { mtd, today };
+  } catch (e) { await shot(page, `${o.key}-error`); await dumpHtml(page, `${o.key}-error`); throw e; }
+  finally { await ctx.close().catch(() => { }); }
+}
+function show(o, bd, r, label) {
+  console.log(`\n================ ${o.key} · ${label} ================`);
+  console.log(`Total Sales: KES ${r.sales?.toLocaleString('en-US')}   Covers: ${r.covers}   Spend per cover: KES ${r.spc ? Math.round(r.spc).toLocaleString('en-US') : '—'}`);
+  console.table(r.waiters.slice().sort((a, b) => b.sales - a.sales).map((w, i) => ({ rank: i + 1, waiter: w.name, sales: w.sales, covers: w.covers, 'spend/cover': w.spc ? Math.round(w.spc) : null })));
+  if (r.frontOffice) console.log(`FrontOffice (not ranked): sales ${r.frontOffice.sales} · covers ${r.frontOffice.covers}`);
+}
+(async () => {
+  const bd = businessDay();
+  log(`Nairobi time ${bd.nairobi} · business date ${bd.day}${bd.closed ? ' (final run for that day: closed)' : ''} · run type ${RUN_TYPE}${DRY ? ' · TEST ONLY: nothing is written to Firebase' : ''}`);
+  if (!OUTLETS.length) throw new Error('No outlet selected');
+  fire();
+  const browser = await chromium.launch({ headless: true });
+  let failures = 0;
+  for (const o of OUTLETS) {
+    if (!o.user || !o.pass || !o.code) { log(`${o.key}: skipped (its GitHub secrets are not set yet)`); continue; }
+    let res = null, err = null; const t0 = Date.now();
+    for (let attempt = 1; attempt <= 2 && !res; attempt++) {
+      try { res = await pullOutlet(browser, o, bd); }
+      catch (e) { err = e; log(`${o.key}: attempt ${attempt} failed: ${e.message}`); reportUrl = ''; if (attempt === 1) { log(`${o.key}: retrying once…`); await sleep(5000); } }
+    }
+    try {
+      if (res) {
+        show(o, bd, res.mtd, `MONTH TO DATE ${bd.first} → ${bd.day}`); show(o, bd, res.today, `BUSINESS DATE ${bd.day}`);
+        if (!DRY) { await save(o, bd, res.mtd, res.today); await record(o, bd, true, '', { sales: res.today.sales, covers: res.today.covers, mtdSales: res.mtd.sales, ms: Date.now() - t0 }); }
+        log(`${o.key}: done`);
+      } else { failures++; await record(o, bd, false, err && err.message, { ms: Date.now() - t0 }); log(`${o.key}: FAILED twice, last good figures kept`); }
+    } catch (e) { failures++; log(`${o.key}: could not save to Firebase: ${e.message}`); }
+    reportUrl = '';
+  }
+  await browser.close();
+  if (failures) process.exitCode = 1;
+})().catch(e => { console.error('Sync stopped:', e.message); process.exitCode = 1; });

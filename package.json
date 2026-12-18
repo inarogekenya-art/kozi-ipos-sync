@@ -1,0 +1,13 @@
+{
+  "name": "kozi-ipos-sync",
+  "private": true,
+  "description": "Pulls Kozi JKIA and Kozi Wilson sales, covers and waiter figures from iPOS247 into the Kozi F&B board (Firebase).",
+  "main": "sync.js",
+  "scripts": { "sync": "node sync.js", "test": "node test-parse.js" },
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "firebase-admin": "^12.7.0",
+    "playwright": "1.48.2",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+  }
+}
