@@ -120,16 +120,48 @@ let reportUrl = '';
 async function openReport(page, o) {
   if (reportUrl) { await page.goto(reportUrl, { waitUntil: 'domcontentloaded' }); await sleep(3000); if (await findDates(page, 3000)) return; }
   const before = page.url();
-  const menuOpen = await firstVisible(page, [f => f.getByText(/^\s*manager\s*$/i)], 1500);
-  const burger = menuOpen ? null : await firstVisible(page, [f => f.locator('ion-menu-button, ion-buttons ion-button').first(), f => f.getByRole('button', { name: /menu|navigation|toggle/i }), f => f.locator('[class*=hamburger], [class*=menu-toggle], .navbar-toggler, [class*=sidebar-toggle], i.fa-bars, .fa-bars, [aria-label*=menu i]'), f => f.getByText('☰')], 10000);
-  if (burger) { await burger.click(); await sleep(1200); }
+  await openMenu(page, o);
   await shot(page, `${o.key}-menu`);
-  if (!(await firstVisible(page, [f => f.getByText(/^\s*reports\s*$/i)], 1500))) await clickText(page, /^\s*manager\s*$/i, 'MANAGER');
-  await clickText(page, /^\s*reports?\s*$/i, 'Reports');
+  if (!(await firstVisible(page, [f => f.getByText(/^\s*reports\s*$/i)], 1500))) await clickText(page, /^\s*manager\s*$/i, 'MANAGER', 4000).catch(() => clickHidden(page, /^manager$/, 'MANAGER'));
+  await clickText(page, /^\s*reports?\s*$/i, 'Reports', 6000).catch(() => clickHidden(page, /^reports$/, 'Reports'));
   await shot(page, `${o.key}-reports`);
   await clickText(page, /cashier\s*sales\s*detail/i, 'Cashier Sales Detail', 20000);
   await sleep(2500); await shot(page, `${o.key}-report-options`);
   if (page.url() !== before) { reportUrl = page.url(); log('report page:', reportUrl); }
+}
+// The side menu (ORDERING / MANAGER / INVENTORY / OTHER). Opened by the icon at the top left, left of the page title.
+async function openMenu(page, o) {
+  const seen = async () => !!(await firstVisible(page, [f => f.getByText(/^\s*manager\s*$/i)], 1500));
+  if (await seen()) return;
+  // 1) the Ionic side menu, opened directly
+  await page.evaluate(async () => { const m = document.querySelector('ion-menu'); if (m && m.open) { try { await m.open(); } catch (e) { } } }).catch(() => { });
+  await sleep(1200); if (await seen()) { log('  menu opened (ion-menu)'); return; }
+  // 2) a menu button
+  const btn = await firstVisible(page, [f => f.locator('ion-menu-button, ion-menu-toggle'), f => f.getByRole('button', { name: /menu|navigation|toggle/i }), f => f.locator('[class*=hamburger], [class*=menu-toggle], .navbar-toggler, [aria-label*=menu i]')], 2500);
+  if (btn) { await btn.click().catch(() => { }); await sleep(1500); if (await seen()) { log('  menu opened (button)'); return; } }
+  // 3) the top-left icon: click each small clickable thing in the top-left corner until the menu shows
+  const spots = await page.evaluate(() => {
+    const out = [];
+    for (const e of document.querySelectorAll('button, ion-button, ion-icon, svg, [role=button], img, div, span')) {
+      const r = e.getBoundingClientRect();
+      if (r.width >= 12 && r.width <= 80 && r.height >= 12 && r.height <= 80 && r.left < 160 && r.top < 140) out.push([Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2)]);
+    }
+    const seen = new Set(); return out.filter(([x, y]) => { const k = Math.round(x / 8) + ':' + Math.round(y / 8); if (seen.has(k)) return false; seen.add(k); return true; }).slice(0, 8);
+  }).catch(() => []);
+  for (const [x, y] of spots) {
+    await page.mouse.click(x, y); await sleep(1300);
+    if (await seen()) { log(`  menu opened (top-left icon at ${x},${y})`); return; }
+  }
+  await shot(page, `${o.key}-menu-not-found`); await dumpHtml(page, `${o.key}-menu-not-found`);
+  // 4) last resort: click the hidden menu entries directly
+  log('  menu did not show; trying the menu entries directly');
+}
+async function clickHidden(page, re, what) {
+  const ok = await page.evaluate(src => { const re = new RegExp(src, 'i');
+    const el = [...document.querySelectorAll('ion-item, ion-label, a, button, div, span, p')].find(e => re.test((e.textContent || '').trim()) && e.children.length <= 3);
+    if (!el) return false; (el.closest('ion-item, a, button, [role=button]') || el).click(); return true; }, re.source).catch(() => false);
+  if (!ok) throw new Error(`Could not find "${what}" on the page`);
+  log('clicked (hidden)', what); await sleep(1500);
 }
 async function findDates(page, timeout = 10000) { // the From / To date boxes
   const end = Date.now() + timeout;
