@@ -18,8 +18,8 @@ const DEBUG_DIR = path.join(__dirname, 'debug');
 fs.mkdirSync(DEBUG_DIR, { recursive: true });
 
 const OUTLETS = [
-  { key: 'JKIA', user: ENV.IPOS_JKIA_USER, pass: ENV.IPOS_JKIA_PASS, code: ENV.IPOS_JKIA_CODE, outlet: ENV.IPOS_JKIA_OUTLET || 'Kozi Suites', salesCol: 'C', coversCol: 'O' },
-  { key: 'WILSON', user: ENV.IPOS_WILSON_USER, pass: ENV.IPOS_WILSON_PASS, code: ENV.IPOS_WILSON_CODE, outlet: ENV.IPOS_WILSON_OUTLET || 'Kozi Wilson', salesCol: 'G', coversCol: 'P' },
+  { key: 'JKIA', user: ENV.IPOS_JKIA_USER, pass: ENV.IPOS_JKIA_PASS, code: ENV.IPOS_JKIA_CODE, outlet: ENV.IPOS_JKIA_OUTLET || 'Kozi Suites', terminal: ENV.IPOS_JKIA_TERMINAL || '', salesCol: 'C', coversCol: 'O' },
+  { key: 'WILSON', user: ENV.IPOS_WILSON_USER, pass: ENV.IPOS_WILSON_PASS, code: ENV.IPOS_WILSON_CODE, outlet: ENV.IPOS_WILSON_OUTLET || 'Kozi Wilson', terminal: ENV.IPOS_WILSON_TERMINAL || '', salesCol: 'G', coversCol: 'P' },
 ].filter(o => ONLY === 'BOTH' || o.key === ONLY);
 
 // ---------------------------------------------------------------- dates in Africa/Nairobi (UTC+3, no daylight saving)
@@ -74,15 +74,57 @@ async function login(page, o) {
   await sleep(5000);
   if (await pass.isVisible().catch(() => false)) { await shot(page, `${o.key}-login-failed`); throw new Error('Login did not go through (wrong user name, password or restaurant code?)'); }
   log(o.key, 'logged in');
+  await chooseTerminal(page, o);
+}
+// After signing in, iPOS asks for Outlet and Terminal, then "Get me In".
+async function chooseTerminal(page, o) {
+  const getIn = await firstVisible(page, [f => f.locator('[data-testid="terminaloutlet-btn-submit"]'), f => f.getByText(/^\s*get me in\s*$/i)], 8000);
+  if (!getIn) { log('  (no Outlet/Terminal screen)'); return; }
+  const want = (o.terminal || '').trim();
+  const overlay = 'ion-modal, ion-popover, ion-action-sheet, ion-alert, ion-select-popover, [role=dialog], [role=listbox]';
+  // Outlet: only change it when it is not already the right one
+  const outBox = page.locator('[data-testid="terminaloutlet-inp-outlet"] input').first();
+  const outNow = await outBox.inputValue().catch(() => '');
+  if (o.outlet && outNow && !outNow.toLowerCase().includes(o.outlet.toLowerCase())) {
+    await page.locator('[data-testid="terminaloutlet-inp-outlet"]').first().click(); await sleep(1500); await shot(page, `${o.key}-outlet-list`);
+    const opt = await firstVisible(page, [f => f.locator(overlay).getByText(new RegExp(o.outlet, 'i'))], 5000);
+    if (opt) { await opt.click(); await sleep(800); await okButton(page); log('  outlet chosen:', o.outlet); }
+  } else log('  outlet:', outNow || '(empty)');
+  // Terminal
+  await page.locator('[data-testid="terminaloutlet-inp-terminal"]').first().click(); await sleep(1800);
+  await shot(page, `${o.key}-terminal-list`);
+  const names = await page.evaluate(sel => {
+    const box = [...document.querySelectorAll(sel)].filter(e => e.getBoundingClientRect().height > 0).pop(); if (!box) return [];
+    const items = [...box.querySelectorAll('ion-item, ion-radio, button, [role=option], [role=radio], li, .alert-radio-label, ion-label')]
+      .map(e => (e.innerText || '').trim()).filter(t => t && t.length < 60 && !/^(cancel|ok|done|close|search)$/i.test(t));
+    return [...new Set(items)];
+  }, overlay).catch(() => []);
+  log('  terminals offered: ' + JSON.stringify(names));
+  const pick = want ? names.find(n => n.toLowerCase().includes(want.toLowerCase())) : (names.find(n => /^terminal\s*1$/i.test(n)) || names[0]);
+  if (!pick) throw new Error('Terminal list: ' + (names.length ? `no terminal called "${want}" (offered: ${names.join(' | ')})` : 'could not read the list of terminals'));
+  const opt = await firstVisible(page, [f => f.locator(overlay).getByText(pick, { exact: true }), f => f.locator(overlay).getByText(pick)], 5000);
+  if (!opt) throw new Error('Terminal list: could not click "' + pick + '"');
+  await opt.click(); await sleep(800); await okButton(page);
+  log('  terminal chosen:', pick);
+  await shot(page, `${o.key}-terminal-set`);
+  await page.locator('[data-testid="terminaloutlet-btn-submit"]').first().click();
+  await sleep(6000); await shot(page, `${o.key}-after-get-me-in`);
+  if (await page.locator('[data-testid="terminaloutlet-btn-submit"]').first().isVisible().catch(() => false)) throw new Error('"Get me In" did not go through (is a terminal picked?)');
+  log('  in: ' + page.url());
+}
+async function okButton(page) {
+  const ok = await firstVisible(page, [f => f.locator('ion-alert button, ion-modal button, ion-popover button, [role=dialog] button').filter({ hasText: /^\s*(ok|done|select|apply)\s*$/i })], 1500);
+  if (ok) { await ok.click(); await sleep(600); }
 }
 let reportUrl = '';
 async function openReport(page, o) {
   if (reportUrl) { await page.goto(reportUrl, { waitUntil: 'domcontentloaded' }); await sleep(3000); if (await findDates(page, 3000)) return; }
   const before = page.url();
-  const burger = await firstVisible(page, [f => f.getByRole('button', { name: /menu|navigation|toggle/i }), f => f.locator('[class*=hamburger], [class*=menu-toggle], .navbar-toggler, [class*=sidebar-toggle], i.fa-bars, .fa-bars, [aria-label*=menu i]'), f => f.getByText('☰')], 10000);
+  const menuOpen = await firstVisible(page, [f => f.getByText(/^\s*manager\s*$/i)], 1500);
+  const burger = menuOpen ? null : await firstVisible(page, [f => f.locator('ion-menu-button, ion-buttons ion-button').first(), f => f.getByRole('button', { name: /menu|navigation|toggle/i }), f => f.locator('[class*=hamburger], [class*=menu-toggle], .navbar-toggler, [class*=sidebar-toggle], i.fa-bars, .fa-bars, [aria-label*=menu i]'), f => f.getByText('☰')], 10000);
   if (burger) { await burger.click(); await sleep(1200); }
   await shot(page, `${o.key}-menu`);
-  await clickText(page, /^\s*manager\s*$/i, 'MANAGER');
+  if (!(await firstVisible(page, [f => f.getByText(/^\s*reports\s*$/i)], 1500))) await clickText(page, /^\s*manager\s*$/i, 'MANAGER');
   await clickText(page, /^\s*reports?\s*$/i, 'Reports');
   await shot(page, `${o.key}-reports`);
   await clickText(page, /cashier\s*sales\s*detail/i, 'Cashier Sales Detail', 20000);
