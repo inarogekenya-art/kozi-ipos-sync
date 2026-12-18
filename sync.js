@@ -68,11 +68,17 @@ async function login(page, o) {
   const pass = await firstVisible(page, [f => f.getByLabel(/password/i), f => f.locator('input[type=password]')]);
   const code = await firstVisible(page, [f => f.getByLabel(/restaurant\s*code|code/i), f => f.getByPlaceholder(/code/i), f => f.locator('input[name*=code i], input[id*=code i], input[name*=rest i], input[id*=rest i]')]);
   if (!user || !pass || !code) throw new Error('Login page: could not find the User Name / Password / Restaurant Code boxes');
-  await user.fill(o.user); await pass.fill(o.pass); await code.fill(o.code);
+  const U = String(o.user || '').trim(), P = String(o.pass || '').replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, ''), C = String(o.code || '').trim();
+  log(`  ${o.key} login: user ${U.length} letters, password ${P.length} letters, code ${C.length} digits`);
+  await user.fill(U); await pass.fill(P); await code.fill(C);
   const btn = await firstVisible(page, [f => f.getByRole('button', { name: /log\s*in|sign\s*in|submit|continue/i }), f => f.locator('button[type=submit], input[type=submit]')], 5000);
   if (btn) await btn.click(); else await pass.press('Enter');
-  await sleep(5000);
-  if (await pass.isVisible().catch(() => false)) { await shot(page, `${o.key}-login-failed`); throw new Error('Login did not go through (wrong user name, password or restaurant code?)'); }
+  for (let i = 0; i < 10 && await pass.isVisible().catch(() => false); i++) await sleep(2000); // slow logins: wait up to ~20 s
+  if (await pass.isVisible().catch(() => false)) {
+    await shot(page, `${o.key}-login-failed`); await dumpHtml(page, `${o.key}-login-failed`);
+    const said = await page.evaluate(() => [...document.querySelectorAll('ion-toast, [role=alert], .alert, .toast, .error, .invalid-feedback, ion-text[color=danger], .text-danger')].map(e => (e.shadowRoot ? e.shadowRoot.textContent : e.textContent) || '').map(t => t.replace(/\s+/g, ' ').trim()).filter(Boolean).join(' | ')).catch(() => '');
+    throw new Error('Login did not go through' + (said ? ` — iPOS said: "${said.slice(0, 200)}"` : ' (wrong user name, password or restaurant code?)'));
+  }
   log(o.key, 'logged in');
   await chooseTerminal(page, o);
 }
