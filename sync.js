@@ -241,10 +241,16 @@ async function exportExcel(page, o, label) {
   const dl = view.waitForEvent('download', { timeout: 60000 });
   const xls = await firstVisible(view, [f => f.getByText(/microsoft\s*excel\s*file/i), f => f.getByRole('menuitem', { name: /excel/i }), f => f.getByText(/^\s*excel/i)], 10000);
   if (!xls) throw new Error('Report viewer: no "Microsoft Excel File" in the Save menu');
-  await xls.click(); await sleep(1500);
-  const okBtn = await firstVisible(view, [f => f.getByRole('button', { name: /^\s*(ok|export|save|download)\s*$/i })], 4000); // an export-options dialog, if there is one
-  if (okBtn) { await okBtn.click(); log('  confirmed export options'); }
-  const d = await dl; const file = path.join(DEBUG_DIR, `${o.key}-${label}.${(d.suggestedFilename().split('.').pop() || 'xlsx')}`);
+  await xls.click(); log('  clicked Microsoft Excel File'); await sleep(2500); await shot(view, `${o.key}-${label}-export-settings`);
+  // the "Export Settings" dialog (Stimulsoft): its OK is often a plain <div>/<td> with the text "OK", not a real button
+  let okBtn = await firstVisible(view, [f => f.getByRole('button', { name: /^\s*ok\s*$/i }), f => f.getByText(/^\s*ok\s*$/i), f => f.locator('text=/^\\s*OK\\s*$/')], 12000);
+  if (okBtn) { await okBtn.click({ force: true }).catch(() => { }); log('  clicked OK on Export Settings'); }
+  else {
+    const hit = await view.evaluate(() => { const el = [...document.querySelectorAll('*')].reverse().find(e => e.childElementCount === 0 && /^\s*ok\s*$/i.test(e.textContent || '') && e.getBoundingClientRect().height > 0); if (el) { (el.closest('button,[role=button],td,div') || el).click(); return true; } return false; }).catch(() => false);
+    log(hit ? '  clicked OK (by text)' : '  no OK button found, pressing Enter'); if (!hit) await view.keyboard.press('Enter').catch(() => { });
+  }
+  let d = await Promise.race([dl, sleep(25000).then(() => null)]);
+  if (!d) { await shot(view, `${o.key}-${label}-no-download`); await dumpHtml(view, `${o.key}-${label}-no-download`); log('  no download yet, trying Enter once more'); await view.keyboard.press('Enter').catch(() => { }); d = await dl; } const file = path.join(DEBUG_DIR, `${o.key}-${label}.${(d.suggestedFilename().split('.').pop() || 'xlsx')}`);
   await d.saveAs(file); log('  downloaded', path.basename(file));
   if (pop) await pop.close().catch(() => { });
   return fs.readFileSync(file);
