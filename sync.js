@@ -264,17 +264,24 @@ async function exportExcel(page, o, label) {
 // ---- the Cashier Sales Detail options page (seen 18 Dec 2026): Date = two buttons showing 18/Dec/2026, Outlet = a combobox,
 //      tick boxes have ids (includeCategory, include_waitersales, …), and "Report" / "Print" / "Reset" at the bottom.
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+// iPOS shows dates in the outlet's own format: JKIA 01/Dec/2026, Wilson 18-12-2026. Work out which, per page.
+const DATE_FORMS = [['dd/MMM/yyyy', '^\\d{1,2}/[A-Za-z]{3}/\\d{4}$'], ['dd-MMM-yyyy', '^\\d{1,2}-[A-Za-z]{3}-\\d{4}$'], ['dd-MM-yyyy', '^\\d{1,2}-\\d{1,2}-\\d{4}$'], ['dd/MM/yyyy', '^\\d{1,2}/\\d{1,2}/\\d{4}$'], ['yyyy-MM-dd', '^\\d{4}-\\d{2}-\\d{2}$']];
+let pageDateFmt = 'dd/MMM/yyyy';
 async function dateButtons(page) {
-  const idx = await page.evaluate(() => {
-    const re = /^\d{1,2}\/[A-Za-z]{3}\/\d{4}$/;
-    const btns = [...document.querySelectorAll('button')].filter(b => re.test((b.innerText || '').trim()) && b.getBoundingClientRect().height > 0);
-    btns.forEach((b, i) => b.setAttribute('data-kzd', String(i)));
-    return btns.length;
-  }).catch(() => 0);
-  return idx >= 2 ? [page.locator('button[data-kzd="0"]'), page.locator('button[data-kzd="1"]')] : null;
+  const res = await page.evaluate(forms => {
+    const btns = [...document.querySelectorAll('button')].filter(b => b.getBoundingClientRect().height > 0);
+    for (const [f, src] of forms) {
+      const re = new RegExp(src); const hit = btns.filter(b => re.test((b.innerText || '').trim()));
+      if (hit.length >= 2) { hit.forEach((b, i) => b.setAttribute('data-kzd', String(i))); return f; }
+    }
+    return null;
+  }, DATE_FORMS).catch(() => null);
+  if (!res) return null;
+  pageDateFmt = res;
+  return [page.locator('button[data-kzd="0"]'), page.locator('button[data-kzd="1"]')];
 }
 async function pickDate(page, btn, isoDay, which) {
-  const want = fmt(isoDay, 'dd/MMM/yyyy');
+  const want = fmt(isoDay, pageDateFmt);
   const now = ((await btn.innerText().catch(() => '')) || '').trim();
   if (now.toLowerCase() === want.toLowerCase()) { log(`  ${which} date already ${want}`); return; }
   await btn.click(); await sleep(900);
@@ -319,8 +326,8 @@ async function setDates(page, o, from, to) {
   let b2 = await dateButtons(page); await pickDate(page, (b2 || b)[1], to, 'to');
   b2 = await dateButtons(page);
   const shown = b2 ? [await b2[0].innerText(), await b2[1].innerText()].map(t => t.trim()) : [];
-  log(`  dates now: ${shown.join(' → ')} (wanted ${fmt(from, 'dd/MMM/yyyy')} → ${fmt(to, 'dd/MMM/yyyy')})`);
-  if (shown.length === 2 && (shown[0].toLowerCase() !== fmt(from, 'dd/MMM/yyyy').toLowerCase() || shown[1].toLowerCase() !== fmt(to, 'dd/MMM/yyyy').toLowerCase())) {
+  log(`  dates now: ${shown.join(' → ')} (wanted ${fmt(from, pageDateFmt)} → ${fmt(to, pageDateFmt)}, format ${pageDateFmt})`);
+  if (shown.length === 2 && (shown[0].toLowerCase() !== fmt(from, pageDateFmt).toLowerCase() || shown[1].toLowerCase() !== fmt(to, pageDateFmt).toLowerCase())) {
     await shot(page, `${o.key}-dates-wrong`); throw new Error(`Report options: the dates show ${shown.join(' → ')}, not the ones asked for`);
   }
 }
