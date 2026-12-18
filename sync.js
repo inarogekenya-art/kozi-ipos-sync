@@ -371,9 +371,10 @@ function fire() {
 }
 const SALES_SHEET = { idx: 7, name: 'SALES & OCCUPANCY' }, COVERS_SHEET = { idx: 1, name: 'CURRENT VS EXPECTED' }; // sheet positions in the board (new sheets are only ever added at the end)
 const ROW0 = 5, SER0 = 46235; // row 5 = 1 Aug 2026 on both sheets
-async function putCell(sheet, col, row, value, outlet) {
+async function putCell(sheet, col, row, value, outlet, onlyEmpty = false) {
   const id = `s${sheet.idx}_b${Math.floor((row - 1) / 25)}`, a = col + row, ref = db.doc('cells/' + id);
   const snap = await ref.get(); const cur = snap.exists && snap.data().c && snap.data().c[a];
+  if (onlyEmpty && cur && cur.v !== null && cur.v !== '' && cur.v !== undefined) return 'kept';
   if (cur && cur.k === 'n' && Math.abs(cur.v - value) < 0.005) return false;
   const now = Date.now();
   await ref.set({ sheet: sheet.name, c: { [a]: { k: 'n', v: value, by: 'ipos-sync', at: now } } }, { merge: true });
@@ -399,6 +400,42 @@ async function record(o, bd, ok, err, extra = {}) {
   await db.collection('ipos_runs').add({ at, outlet: o.key, ok, error: err ? String(err).slice(0, 500) : '', runType: RUN_TYPE, date: bd.day, ...extra });
   const m = ok ? { lastOk: now, lastDate: bd.day, sales: extra.sales ?? null, covers: extra.covers ?? null } : { lastFail: now, lastError: String(err).slice(0, 300) };
   await db.doc('meta/ipos').set({ [o.key]: m, lastRunAt: now, lastRunType: RUN_TYPE }, { merge: true });
+}
+
+
+// ---- backfill: fill the missing days of this month (1st → yesterday), one day report each.
+//      run type "backfill" fills only days that are empty on the board; "backfill-all" overwrites every day with iPOS.
+async function backfill(browser, bd, all) {
+  const days = []; for (let d = bd.first; d < bd.day; d = iso(new Date(Date.parse(d + 'T00:00:00Z') + 86400000))) days.push(d);
+  log(`Backfill ${bd.first} → ${days[days.length - 1] || '-'} (${days.length} days) · ${all ? 'overwrite every day' : 'only days still empty on the board'}`);
+  for (const o of OUTLETS) {
+    if (!o.user || !o.pass || !o.code) { log(`${o.key}: skipped (its GitHub secrets are not set yet)`); continue; }
+    const ctx = await browser.newContext({ acceptDownloads: true, viewport: { width: 1440, height: 900 }, timezoneId: 'Africa/Nairobi', locale: 'en-GB' });
+    const page = await ctx.newPage(); page.setDefaultTimeout(30000);
+    const rows = [];
+    try {
+      await login(page, o);
+      for (const day of days) {
+        let r = null;
+        for (let t = 1; t <= 2 && !r; t++) { try { r = await runReport(page, o, day, day, 'bf-' + day); } catch (e) { log(`  ${day}: try ${t} failed: ${e.message}`); reportUrl = ''; } }
+        if (!r) { rows.push({ day, sales: 'FAILED' }); continue; }
+        let a = '-', b = '-';
+        if (!DRY) {
+          await db.doc(`ipos/${o.key}_${day}`).set({ outlet: o.key, kind: 'day', month: bd.month, date: day, sales: r.sales, covers: r.covers, spc: r.spc, waiters: r.waiters, frontOffice: r.frontOffice || null, notAssigned: r.notAssigned || null, source: r.source || '', pulledAt: admin.firestore.FieldValue.serverTimestamp(), runType: 'backfill', status: 'closed' });
+          const row = ROW0 + serial(day) - SER0;
+          if (row >= 5 && row <= 522) {
+            a = await putCell(SALES_SHEET, o.salesCol, row, r.sales, o.key, !all);
+            b = r.covers != null ? await putCell(COVERS_SHEET, o.coversCol, row, r.covers, o.key, !all) : '-';
+          }
+        }
+        const word = v => v === 'kept' ? 'kept yours' : v === true ? 'filled' : v === false ? 'same' : v;
+        rows.push({ day, sales: r.sales, covers: r.covers, 'board sales': word(a), 'board covers': word(b) });
+      }
+      await logout(page);
+    } catch (e) { log(`${o.key}: backfill stopped: ${e.message}`); await shot(page, `${o.key}-backfill-error`); }
+    finally { await ctx.close().catch(() => { }); }
+    console.log(`\n================ ${o.key} · BACKFILL ================`); console.table(rows);
+  }
 }
 
 // ---------------------------------------------------------------- main
@@ -430,6 +467,7 @@ function show(o, bd, r, label) {
   if (!OUTLETS.length) throw new Error('No outlet selected');
   fire();
   const browser = await chromium.launch({ headless: true });
+  if (/^backfill/i.test(RUN_TYPE)) { await backfill(browser, bd, /all/i.test(RUN_TYPE)); await browser.close(); return; }
   let failures = 0;
   for (const o of OUTLETS) {
     if (!o.user || !o.pass || !o.code) { log(`${o.key}: skipped (its GitHub secrets are not set yet)`); continue; }
