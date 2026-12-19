@@ -124,16 +124,52 @@ async function okButton(page) {
 }
 let reportUrl = '';
 async function openReport(page, o) {
-  if (reportUrl) { await page.goto(reportUrl, { waitUntil: 'domcontentloaded' }); await sleep(3000); if (await findDates(page, 3000)) return; }
   const before = page.url();
-  await openMenu(page, o);
-  await shot(page, `${o.key}-menu`);
-  if (!(await firstVisible(page, [f => f.getByText(/^\s*reports\s*$/i)], 1500))) await clickText(page, /^\s*manager\s*$/i, 'MANAGER', 4000).catch(() => clickHidden(page, /^manager$/, 'MANAGER'));
-  await clickText(page, /^\s*reports?\s*$/i, 'Reports', 6000).catch(() => clickHidden(page, /^reports$/, 'Reports'));
-  await shot(page, `${o.key}-reports`);
-  await clickText(page, /cashier\s*sales\s*detail/i, 'Cashier Sales Detail', 20000);
+  let ok = false;
+  try {
+    await openMenu(page, o);
+    await shot(page, `${o.key}-menu`);
+    if (!(await firstVisible(page, [f => f.locator('[data-testid="sidepanel-ite-menu-reports"]'), f => f.getByText(/^\s*reports\s*$/i)], 1500)))
+      await clickText(page, /^\s*manager\s*$/i, 'MANAGER', 4000).catch(() => clickHidden(page, /^manager$/, 'MANAGER'));
+    // Reports has a fixed id in iPOS's menu: use it first, text only as a fallback
+    const rep = page.locator('[data-testid="sidepanel-ite-menu-reports"]').first();
+    if (await rep.count()) { await rep.click({ force: true, timeout: 5000 }).catch(() => rep.evaluate(e => e.click())); log('clicked Reports (menu id)'); await sleep(2500); }
+    else await clickText(page, /^\s*reports?\s*$/i, 'Reports', 6000).catch(() => clickHidden(page, /^reports$/, 'Reports'));
+    await shot(page, `${o.key}-reports`);
+    ok = await pickCashierReport(page, 12000);
+  } catch (e) { log('  menu route failed: ' + e.message); }
+  if (!ok) {
+    // plan B: open the Reports page straight from its web address, then find the report (search box if needed)
+    log('  opening the Reports page directly');
+    await page.keyboard.press('Escape').catch(() => { });
+    await page.goto(URL.replace(/\/$/, '') + '/pos/report', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => { });
+    await sleep(5000); await shot(page, `${o.key}-reports-direct`);
+    ok = await pickCashierReport(page, 30000);
+  }
+  if (!ok) { await dumpHtml(page, `${o.key}-reports`); throw new Error('Could not find "Cashier Sales Detail" on the Reports page'); }
   await sleep(2500); await shot(page, `${o.key}-report-options`);
   if (page.url() !== before) { reportUrl = page.url(); log('report page:', reportUrl); }
+}
+// find and click "Cashier Sales Detail" in the report list: visible link → search box → open the report groups
+async function pickCashierReport(page, timeout) {
+  const end = Date.now() + timeout;
+  while (Date.now() < end) {
+    const hit = await page.evaluate(() => {
+      const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+      const el = [...document.querySelectorAll('span[title], ion-label, span, div')].find(e => /^\s*cashier\s*sales\s*detail\s*$/i.test(e.getAttribute('title') || e.textContent || '') && e.childElementCount <= 1 && vis(e));
+      if (el) { (el.closest('ion-item') || el).click(); return 'clicked'; }
+      return '';
+    }).catch(() => '');
+    if (hit) { log('clicked Cashier Sales Detail'); await sleep(1500); return true; }
+    // not visible yet: type it into the report search box on the left, and open any closed report group
+    await page.evaluate(() => {
+      const box = [...document.querySelectorAll('ion-card-content input')].find(i => i.getBoundingClientRect().width > 0);
+      if (box && !box.value) { const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; set.call(box, 'Cashier Sales Detail'); box.dispatchEvent(new Event('input', { bubbles: true })); }
+      [...document.querySelectorAll('ion-item-divider')].filter(d => /sales report|recommended/i.test(d.textContent || '') && !d.classList.contains('active-parent')).forEach(d => d.click());
+    }).catch(() => { });
+    await sleep(2000);
+  }
+  return false;
 }
 // The side menu (ORDERING / MANAGER / INVENTORY / OTHER). Opened by the icon at the top left, left of the page title.
 async function openMenu(page, o) {
