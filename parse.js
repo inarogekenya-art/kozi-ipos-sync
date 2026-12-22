@@ -70,6 +70,12 @@ function parseRows(rows, log = () => { }) {
   const sumCov = people.reduce((x, l) => x + (l.count || 0), 0);
   if (Math.abs(sumCov - wsec.total.count) > 0.5) out.notes.push(`Check: the ${from} lines add up to ${sumCov} covers but the Waiter Wise Total says ${wsec.total.count}`);
   out.spc = out.covers ? out.sales / out.covers : null;
+  // ---- Menu Item: pieces sold per item (whole outlet), for the upsell of the day and the item list
+  try {
+    const msec = section(rows, /^menu\s*items?$/i, log);
+    out.items = msec ? msec.lines.filter(l => l.name && l.count != null).map(l => ({ name: l.name, qty: l.count, amount: l.amount || 0 })) : [];
+    if (msec) out.notes.push(`Menu Item: ${out.items.length} items`);
+  } catch (e) { out.items = []; }
   return out;
 }
 
@@ -93,4 +99,24 @@ function section(rows, titleRe, log = () => { }) {
   return { lines, total };
 }
 
-module.exports = { parse, parseRows, rowsOf, toNum, section };
+// ---- the "Hourly Sales" report (Reports › Sales Report › Hourly Sales, seen 22 Dec 2026):
+//   one line per hour "07:00 - 08:00", then Count (= covers) and Value (= sales), and a Total line.
+//   Meals use Manuel's times: breakfast 3am–noon, lunch noon–6pm, dinner 6pm–3am.
+function parseHourlyRows(rows) {
+  const hours = Array.from({ length: 24 }, (_, h) => ({ h, covers: 0, sales: 0 })); let total = null, seen = 0;
+  for (const r of rows) {
+    const cells = r.map(clean), i = cells.findIndex(c => /^\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2}$/.test(c));
+    const nums = r.map(toNum).filter((v, k) => v != null && k !== i);
+    if (i >= 0 && nums.length >= 2) { const h = parseInt(cells[i], 10) % 24; hours[h].covers += nums[nums.length - 2]; hours[h].sales += nums[nums.length - 1]; seen++; continue; }
+    if (cells.some(c => /^total$/i.test(c)) && nums.length >= 2) total = { covers: nums[nums.length - 2], sales: nums[nums.length - 1] };
+  }
+  const meal = h => (h >= 3 && h < 12) ? 'B' : (h >= 12 && h < 18) ? 'L' : 'D';
+  const meals = { B: { covers: 0, sales: 0 }, L: { covers: 0, sales: 0 }, D: { covers: 0, sales: 0 } };
+  hours.forEach(x => { meals[meal(x.h)].covers += x.covers; meals[meal(x.h)].sales += x.sales; });
+  const sum = hours.reduce((a, x) => ({ covers: a.covers + x.covers, sales: a.sales + x.sales }), { covers: 0, sales: 0 });
+  const notes = [`hourly: ${seen} hour lines read · covers ${sum.covers} · sales ${Math.round(sum.sales)}`];
+  if (total && (Math.abs(total.sales - sum.sales) > 1 || Math.abs(total.covers - sum.covers) > 0.5)) notes.push(`hourly: the Total line (${total.covers} · ${total.sales}) differs from the sum of the hours`);
+  return { hours, meals, total: total || sum, lines: seen, notes };
+}
+const parseHourly = buf => parseHourlyRows(rowsOf(buf));
+module.exports = { parse, parseRows, rowsOf, toNum, section, parseHourly, parseHourlyRows };

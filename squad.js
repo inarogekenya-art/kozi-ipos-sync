@@ -154,7 +154,12 @@ async function run(db, admin, bd, log = console.log) {
     q.docs.forEach(d => { dayRec[p.pid][d.id] = d.data(); });
   }
   const hitOn = (pid, d) => !!(dayRec[pid][d] && dayRec[pid][d].hitPc);
-  const pts = {}; const P0 = pid => (pts[pid] = pts[pid] || { month: 0, rev: 0, hit: 0, hype: 0 });
+  const pts = {}; const P0 = pid => (pts[pid] = pts[pid] || { month: 0, rev: 0, hit: 0, hype: 0, cover: 0 });
+  // +20 for each finished day covering a supervisor's day off (approved hand-overs, kozi-team.js)
+  try {
+    const cq = await db.collection('covers').where('status', '==', 'ok').get();
+    cq.docs.forEach(d => { const c = d.data(); (c.days || []).forEach(x => { if (x >= m0 && x < day && x.slice(0, 7) === month && P.has(c.to)) { const y = P0(c.to); y.cover++; y.month += 20; } }); });
+  } catch (e) { console.warn('covers', e.message); }
   for (const r of reviews) { const pid = r.w ? byFull.get(low(r.w)) || pidOf(r.w) : null; if (pid && P.has(pid) && (r.s || 0) >= 3) { const x = P0(pid); x.rev++; x.month += 20; } }
   // today's hit is worked out below; earlier days come from the saved records
   const todayHit = {};
@@ -199,6 +204,7 @@ async function run(db, admin, bd, log = console.log) {
     const board = byOutlet._board || []; delete byOutlet._board;
     const sum = k => Object.values(byOutlet).reduce((a, b) => a + (b[k] || 0), 0);
     const T = { outlet: o, code: code(p.pid, day), sales: sum('todaySales') || (fig(dayDocs[o][day], p.pid) ? 0 : null), covers: sum('todayCovers') || null, target: null };
+    { const sh = ((needs[o] || {}).shift || {})[p.pid]; if (sh && day === (cfg.today || day)) { T.target = num(sh.sales); T.coversTarget = num(sh.covers); T.shiftWhy = sh.why ? { why: sh.why, meal: sh.meal || {}, mealTot: sh.mealTot || {}, tot: sh.tot, asPer: sh.asPer } : null; } } // shift targets from the 2027 budget (board publishes them with the rota)
     if (T.sales === 0 && !T.covers) T.sales = null;
     T.spc = T.covers ? sum('todaySales') / T.covers : null;
     T.off = !WORK.has(T.code) && !!T.code;
@@ -209,9 +215,9 @@ async function run(db, admin, bd, log = console.log) {
     const split = {}; if (outs.length > 1) for (const x of outs) split[x] = { sales: byOutlet[x].mtdSales, covers: byOutlet[x].mtdCovers };
     const M = { sales: mS, covers: mC, spc: mC ? mS / mC : null, target: null, split };
     const tg = target(o), rest = num((needs[o] || {}).rest);
-    const pp = pts[p.pid] || { month: 0, rev: 0, hit: 0, hype: 0 };
+    const pp = pts[p.pid] || { month: 0, rev: 0, hit: 0, hype: 0, cover: 0 };
     const rank = (pboard[o] || []).findIndex(x => x.pid === p.pid) + 1;
-    const how = []; if (pp.rev) how.push({ n: pp.rev, what: 'good review' }); if (pp.hit) how.push({ n: pp.hit, what: 'target hit' }); if (pp.hype) how.push({ n: pp.hype, what: 'hype' });
+    const how = []; if (pp.rev) how.push({ n: pp.rev, what: 'good review' }); if (pp.hit) how.push({ n: pp.hit, what: 'target hit' }); if (pp.hype) how.push({ n: pp.hype, what: 'hype' }); if (pp.cover) how.push({ n: pp.cover, what: 'cover day' });
     const squad = WORK.has(T.code) ? squads[o + '_' + T.code] || null : null;
     const up = upsell[o];
     const rotaOut = {}; for (let i = -1; i <= 21; i++) { const d = addDays(day, i), c = code(p.pid, d); if (c) rotaOut[d] = c; }

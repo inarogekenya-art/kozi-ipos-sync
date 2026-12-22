@@ -7,7 +7,7 @@
 const fs = require('fs');
 const path = require('path');
 const { chromium } = require('playwright');
-const { parse } = require('./parse');
+const { parse, parseHourly } = require('./parse');
 
 const ENV = process.env;
 const URL = ENV.IPOS_URL || 'https://app.ipos247.com';
@@ -132,7 +132,7 @@ async function okButton(page) {
   if (ok) { await ok.click(); await sleep(600); }
 }
 let reportUrl = '';
-async function openReport(page, o) {
+async function openReport(page, o, name = 'Cashier Sales Detail') {
   const before = page.url();
   let ok = false;
   try {
@@ -145,7 +145,7 @@ async function openReport(page, o) {
     if (await rep.count()) { await rep.click({ force: true, timeout: 5000 }).catch(() => rep.evaluate(e => e.click())); log('clicked Reports (menu id)'); await sleep(2500); }
     else await clickText(page, /^\s*reports?\s*$/i, 'Reports', 6000).catch(() => clickHidden(page, /^reports$/, 'Reports'));
     await shot(page, `${o.key}-reports`);
-    ok = await pickCashierReport(page, 12000);
+    ok = await pickReport(page, 12000, name);
   } catch (e) { log('  menu route failed: ' + e.message); }
   if (!ok) {
     // plan B: open the Reports page straight from its web address, then find the report (search box if needed)
@@ -153,29 +153,31 @@ async function openReport(page, o) {
     await page.keyboard.press('Escape').catch(() => { });
     await page.goto(URL.replace(/\/$/, '') + '/pos/report', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => { });
     await sleep(5000); await shot(page, `${o.key}-reports-direct`);
-    ok = await pickCashierReport(page, 30000);
+    ok = await pickReport(page, 30000, name);
   }
-  if (!ok) { await dumpHtml(page, `${o.key}-reports`); throw new Error('Could not find "Cashier Sales Detail" on the Reports page'); }
+  if (!ok) { await dumpHtml(page, `${o.key}-reports`); throw new Error(`Could not find "${name}" on the Reports page`); }
   await sleep(2500); await shot(page, `${o.key}-report-options`);
   if (page.url() !== before) { reportUrl = page.url(); log('report page:', reportUrl); }
 }
 // find and click "Cashier Sales Detail" in the report list: visible link → search box → open the report groups
-async function pickCashierReport(page, timeout) {
+async function pickCashierReport(page, timeout) { return pickReport(page, timeout, 'Cashier Sales Detail'); }
+async function pickReport(page, timeout, name) {
   const end = Date.now() + timeout;
   while (Date.now() < end) {
-    const hit = await page.evaluate(() => {
+    const hit = await page.evaluate(name => {
       const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
-      const el = [...document.querySelectorAll('span[title], ion-label, span, div')].find(e => /^\s*cashier\s*sales\s*detail\s*$/i.test(e.getAttribute('title') || e.textContent || '') && e.childElementCount <= 1 && vis(e));
+      const want = name.toLowerCase().replace(/\s+/g, ' ');
+      const el = [...document.querySelectorAll('span[title], ion-label, span, div')].find(e => (e.getAttribute('title') || e.textContent || '').trim().toLowerCase().replace(/\s+/g, ' ') === want && e.childElementCount <= 1 && vis(e));
       if (el) { (el.closest('ion-item') || el).click(); return 'clicked'; }
       return '';
-    }).catch(() => '');
-    if (hit) { log('clicked Cashier Sales Detail'); await sleep(1500); return true; }
+    }, name).catch(() => '');
+    if (hit) { log('clicked ' + name); await sleep(1500); return true; }
     // not visible yet: type it into the report search box on the left, and open any closed report group
     await page.evaluate(() => {
       const box = [...document.querySelectorAll('ion-card-content input')].find(i => i.getBoundingClientRect().width > 0);
-      if (box && !box.value) { const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; set.call(box, 'Cashier Sales Detail'); box.dispatchEvent(new Event('input', { bubbles: true })); }
+      if (box && box.value !== name) { const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; set.call(box, name); box.dispatchEvent(new Event('input', { bubbles: true })); }
       [...document.querySelectorAll('ion-item-divider')].filter(d => /sales report|recommended/i.test(d.textContent || '') && !d.classList.contains('active-parent')).forEach(d => d.click());
-    }).catch(() => { });
+    }, name).catch(() => { });
     await sleep(2000);
   }
   return false;
@@ -472,6 +474,18 @@ async function runReport(page, o, from, to, label, user) {
   r.notes.forEach(n => log('  ' + n));
   return r;
 }
+async function hourly(page, o, from, to, label) {
+  await openReport(page, o, 'Hourly Sales');
+  await setDates(page, o, from, to);
+  await setOutletBox(page, o);
+  const nc = await page.evaluate(() => { const b = document.getElementById('includeNoCharge'); if (!b) return 'none'; if (b.checked) (b.closest('label') || b).click(); return b.checked ? 'still ticked' : 'unticked'; }).catch(() => 'none');
+  if (nc === 'none') await setTick(page, 'Include No Charge', false).catch(() => { }); else log('  Include No Charge: ' + nc);
+  await shot(page, `${o.key}-${label}-options-set`);
+  const buf = await exportExcel(page, o, label);
+  const r = parseHourly(buf); r.notes.forEach(n => log('  ' + n));
+  if (!r.lines) throw new Error('Hourly Sales: no hour lines in the export');
+  return r;
+}
 async function logout(page) {
   try {
     const b = await firstVisible(page, [f => f.getByRole('link', { name: /log\s*out|sign\s*out/i }), f => f.getByRole('button', { name: /log\s*out|sign\s*out/i }), f => f.getByText(/^\s*(log\s*out|logout|sign\s*out)\s*$/i)], 4000);
@@ -504,12 +518,13 @@ async function putCell(sheet, col, row, value, outlet, onlyEmpty = false) {
   await db.doc('log/' + day).set({ day, e: { [now.toString(36) + Math.random().toString(36).slice(2, 7)]: { s: sheet.idx, a, sh: sheet.name, o: cur ? { k: cur.k, v: cur.v } : { k: 'o', v: null }, n: { k: 'n', v: value }, by: 'ipos-sync (' + outlet + ')', at: now } } }, { merge: true });
   return true;
 }
-async function save(o, bd, mtd, today) {
+async function save(o, bd, mtd, today, hours) {
   const at = admin.firestore.FieldValue.serverTimestamp();
   const pick = r => ({ sales: r.sales, covers: r.covers, spc: r.spc, waiters: r.waiters, frontOffice: r.frontOffice || null, notAssigned: r.notAssigned || null, source: r.source || '' });
   const items = Array.isArray(today.items) ? today.items.slice(0, 800) : [];
-  await db.doc(`ipos/${o.key}_MTD_${bd.month}`).set({ outlet: o.key, kind: 'mtd', month: bd.month, from: bd.first, to: bd.day, ...pick(mtd), pulledAt: at, runType: RUN_TYPE, status: bd.closed ? 'closed' : 'live' });
-  await db.doc(`ipos/${o.key}_${bd.day}`).set({ outlet: o.key, kind: 'day', month: bd.month, date: bd.day, ...pick(today), items, pulledAt: at, runType: RUN_TYPE, status: bd.closed ? 'closed' : 'live' });
+  const hr = h => h ? { hours: h.hours, meals: h.meals } : {};
+  await db.doc(`ipos/${o.key}_MTD_${bd.month}`).set({ outlet: o.key, kind: 'mtd', month: bd.month, from: bd.first, to: bd.day, ...pick(mtd), ...hr(hours && hours.mtd), pulledAt: at, runType: RUN_TYPE, status: bd.closed ? 'closed' : 'live' });
+  await db.doc(`ipos/${o.key}_${bd.day}`).set({ outlet: o.key, kind: 'day', month: bd.month, date: bd.day, ...pick(today), ...hr(hours && hours.day), items, pulledAt: at, runType: RUN_TYPE, status: bd.closed ? 'closed' : 'live' });
   // the item names seen on the till (for the upsell drop-down)
   try {
     const ref = db.doc(`ipos_items/${o.key}`), cur = await ref.get();
@@ -577,10 +592,14 @@ async function pullOutlet(browser, o, bd) {
     const mtd = await runReport(page, o, bd.first, bd.day, 'mtd');
     say(`${o.key}: pull 2 · business date ${bd.day}`);
     const today = await runReport(page, o, bd.day, bd.day, 'day');
+    // sales and covers by the hour (month to date and today): splits sales into meals and shapes the waiters' shift targets
+    let hours = null;
+    try { say(`${o.key}: pull 3 · hourly sales ${bd.first} → ${bd.day}`); const hm = await hourly(page, o, bd.first, bd.day, 'hr-mtd'); const hd = await hourly(page, o, bd.day, bd.day, 'hr-day'); hours = { mtd: hm, day: hd }; }
+    catch (e) { say(`${o.key}: hourly sales skipped: ${e.message}`); await shot(page, `${o.key}-hourly-error`); }
     let mine = null;
     try { mine = await upsellByWaiter(page, o, bd); } catch (e) { say(`${o.key}: upsell per waiter skipped: ${e.message}`); await shot(page, `${o.key}-upsell-error`); }
     await logout(page);
-    return { mtd, today, mine };
+    return { mtd, today, mine, hours };
   } catch (e) { await shot(page, `${o.key}-error`); await dumpHtml(page, `${o.key}-error`); throw e; }
   finally { await ctx.close().catch(() => { }); }
 }
@@ -652,7 +671,7 @@ function show(o, bd, r, label) {
     try {
       if (res) {
         show(o, bd, res.mtd, `MONTH TO DATE ${bd.first} → ${bd.day}`); show(o, bd, res.today, `BUSINESS DATE ${bd.day}`);
-        if (!DRY) { await save(o, bd, res.mtd, res.today); await record(o, bd, true, '', { sales: res.today.sales, covers: res.today.covers, mtdSales: res.mtd.sales, ms: Date.now() - t0 }); }
+        if (!DRY) { await save(o, bd, res.mtd, res.today, res.hours); await record(o, bd, true, '', { sales: res.today.sales, covers: res.today.covers, mtdSales: res.mtd.sales, ms: Date.now() - t0 }); }
         say(`${o.key}: done`);
       } else { failures++; await record(o, bd, false, err && err.message, { ms: Date.now() - t0 }); say(`${o.key}: FAILED twice, last good figures kept`); }
     } catch (e) { failures++; say(`${o.key}: could not save to Firebase: ${e.message}`); }
