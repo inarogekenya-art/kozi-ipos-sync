@@ -38,7 +38,16 @@ const fmt = (isoDay, f) => { const [y, m, d] = isoDay.split('-'); const MON = ['
 const DATE_FMT = ENV.IPOS_DATE_FORMAT || 'dd/MMM/yyyy'; // iPOS shows dates like 01/Dec/2026
 
 // ---------------------------------------------------------------- small helpers
-const log = (...a) => console.log(`[${nbo(Date.now()).toISOString().slice(11, 19)}]`, ...a);
+// Quiet logs (the default): the public GitHub log shows only steps, "done" and errors, never names or figures.
+// Everything is still kept in debug/log.txt and in Firebase (ipos_runs, the "log" field), which the public cannot read.
+const QUIET = !/^(0|false|no)$/i.test(ENV.QUIET || '1');
+const LOGBUF = [];
+const stamp = () => `[${nbo(Date.now()).toISOString().slice(11, 19)}]`;
+const line = a => a.map(x => typeof x === 'string' ? x : (() => { try { return JSON.stringify(x); } catch (e) { return String(x); } })()).join(' ');
+const log = (...a) => { const t = stamp() + ' ' + line(a); LOGBUF.push(t); if (!QUIET) console.log(t); };
+const say = (...a) => { const t = stamp() + ' ' + line(a); LOGBUF.push(t); console.log(t); };
+const table = rows => { LOGBUF.push(rows.map(r => Object.values(r).join(' | ')).join('\n')); if (!QUIET) console.table(rows); };
+const out = t => { LOGBUF.push(t); if (!QUIET) console.log(t); };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let shotN = 0;
 async function shot(page, name) { try { await page.screenshot({ path: path.join(DEBUG_DIR, `${String(++shotN).padStart(2, '0')}-${name}.png`), fullPage: true }); } catch (e) { } }
@@ -393,10 +402,69 @@ async function setTicks(page) {
   if (bad.length) { log('  tick boxes by id: ' + JSON.stringify(res) + ' → trying by name'); for (const t of TICK) await setTick(page, t, true); for (const t of UNTICK) await setTick(page, t, false); }
   else log('  tick boxes set (10 ticked, 4 left empty)');
 }
-async function runReport(page, o, from, to, label) {
+// ---- the User box on the options page: a drop-down with its own search box, full names such as "Jackline akech" (22 Dec 2026)
+const OPT_SEL = '[role=option], .ng-option, .ant-select-item-option, li.select2-results__option, .dropdown-item, mat-option';
+async function userBox(page) {
+  for (let i = 0; i < 10; i++) {
+    const ok = await page.evaluate(() => {
+      document.querySelectorAll('[data-kzu]').forEach(e => e.removeAttribute('data-kzu'));
+      const lab = [...document.querySelectorAll('label, span, div, p')].find(l => l.childElementCount === 0 && /^\s*user\s*\*?\s*$/i.test(l.innerText || '') && l.getBoundingClientRect().height > 0);
+      let box = null;
+      for (let p = lab && lab.parentElement, k = 0; p && k < 4 && !box; p = p.parentElement, k++) box = p.querySelector('[role=combobox], ng-select, .ng-select, .ant-select, mat-select, select');
+      if (box) box.setAttribute('data-kzu', '1');
+      return !!box;
+    }).catch(() => false);
+    if (ok) return page.locator('[data-kzu="1"]').first();
+    await sleep(1500);
+  }
+  return null;
+}
+// is this name now shown in the User box? (the box itself may be an empty input, so look at it and a few levels up)
+const userShows = (page, name) => page.locator('[data-kzu="1"]').first().evaluate((e, n) => {
+  n = n.toLowerCase(); const t = x => ((x.getAttribute && x.getAttribute('title')) || '') + ' ' + (x.innerText || '') + ' ' + (x.value || '');
+  for (let p = e, k = 0; p && k < 4; p = p.parentElement, k++) if (t(p).toLowerCase().includes(n)) return true;
+  return false;
+}, name).catch(() => false);
+async function userNames(page) { // every name in the User drop-down (the list scrolls, so read it while scrolling)
+  const box = await userBox(page); if (!box) throw new Error('Report options: no User box');
+  await box.click(); await sleep(1000);
+  const names = new Set();
+  for (let i = 0; i < 60; i++) {
+    const r = await page.evaluate(sel => {
+      const opts = [...document.querySelectorAll(sel)].filter(e => e.getBoundingClientRect().height > 0);
+      const txt = opts.map(e => (e.innerText || '').trim()).filter(Boolean);
+      let sc = opts[0] && opts[0].parentElement; while (sc && sc.scrollHeight <= sc.clientHeight + 2) sc = sc.parentElement;
+      let more = false;
+      if (sc && sc !== document.body && sc !== document.documentElement && sc !== document.scrollingElement) { const b = sc.scrollTop; sc.scrollTop = b + Math.max(40, sc.clientHeight * 0.7); more = sc.scrollTop > b; }
+      return { txt, more };
+    }, OPT_SEL).catch(() => ({ txt: [], more: false }));
+    r.txt.forEach(t => names.add(t)); if (!r.more) break; await sleep(300);
+  }
+  await page.keyboard.press('Escape').catch(() => { }); await sleep(400);
+  return [...names];
+}
+async function setUser(page, name) {
+  const box = await userBox(page); if (!box) throw new Error('Report options: no User box');
+  await box.click(); await sleep(800);
+  const inp = await firstVisible(page, [f => f.locator('.ng-dropdown-panel input, [role=listbox] input, .ant-select-dropdown input, .select2-search__field, .dropdown-menu input'), f => f.locator('input:focus')], 2500);
+  if (inp) { await inp.fill('').catch(() => { }); await inp.type(name, { delay: 40 }); } else await page.keyboard.type(name, { delay: 40 });
+  await sleep(1000);
+  const clicked = await page.evaluate(([sel, n]) => {
+    const opts = [...document.querySelectorAll(sel)].filter(e => e.getBoundingClientRect().height > 0);
+    const hit = opts.find(e => (e.innerText || '').trim().toLowerCase() === n.toLowerCase());
+    if (!hit) return false; hit.scrollIntoView({ block: 'nearest' }); hit.click(); return true;
+  }, [OPT_SEL, name]).catch(() => false);
+  if (!clicked) { await page.keyboard.press('Escape').catch(() => { }); throw new Error(`"${name}" is not in the User list`); }
+  await sleep(700); await page.keyboard.press('Escape').catch(() => { }); await sleep(300);
+  await userBox(page);
+  if (!(await userShows(page, name))) throw new Error(`the User box does not show "${name}" after picking it`);
+}
+async function runReport(page, o, from, to, label, user) {
   await openReport(page, o);
   await setDates(page, o, from, to);
   await setOutletBox(page, o);
+  if (user) await setUser(page, user); // team reports (mtd, day) always run first, on a fresh page, before any User is picked
+
   await setTicks(page);
   await shot(page, `${o.key}-${label}-options-set`);
   const buf = await exportExcel(page, o, label);
@@ -439,8 +507,15 @@ async function putCell(sheet, col, row, value, outlet, onlyEmpty = false) {
 async function save(o, bd, mtd, today) {
   const at = admin.firestore.FieldValue.serverTimestamp();
   const pick = r => ({ sales: r.sales, covers: r.covers, spc: r.spc, waiters: r.waiters, frontOffice: r.frontOffice || null, notAssigned: r.notAssigned || null, source: r.source || '' });
+  const items = Array.isArray(today.items) ? today.items.slice(0, 800) : [];
   await db.doc(`ipos/${o.key}_MTD_${bd.month}`).set({ outlet: o.key, kind: 'mtd', month: bd.month, from: bd.first, to: bd.day, ...pick(mtd), pulledAt: at, runType: RUN_TYPE, status: bd.closed ? 'closed' : 'live' });
-  await db.doc(`ipos/${o.key}_${bd.day}`).set({ outlet: o.key, kind: 'day', month: bd.month, date: bd.day, ...pick(today), pulledAt: at, runType: RUN_TYPE, status: bd.closed ? 'closed' : 'live' });
+  await db.doc(`ipos/${o.key}_${bd.day}`).set({ outlet: o.key, kind: 'day', month: bd.month, date: bd.day, ...pick(today), items, pulledAt: at, runType: RUN_TYPE, status: bd.closed ? 'closed' : 'live' });
+  // the item names seen on the till (for the upsell drop-down)
+  try {
+    const ref = db.doc(`ipos_items/${o.key}`), cur = await ref.get();
+    const names = new Set((cur.exists && cur.data().names) || []); for (const it of items) if (it.name) names.add(it.name);
+    if (items.length) await ref.set({ names: [...names].sort((a, b) => a.localeCompare(b)).slice(0, 1500), at: Date.now() });
+  } catch (e) { log('  item list not saved: ' + e.message); }
   const row = ROW0 + serial(bd.day) - SER0;
   if (row >= 5 && row <= 522) {
     const a = await putCell(SALES_SHEET, o.salesCol, row, today.sales, o.key);
@@ -451,7 +526,7 @@ async function save(o, bd, mtd, today) {
 async function record(o, bd, ok, err, extra = {}) {
   if (DRY) return;
   const at = admin.firestore.FieldValue.serverTimestamp(), now = admin.firestore.Timestamp.now();
-  await db.collection('ipos_runs').add({ at, outlet: o.key, ok, error: err ? String(err).slice(0, 500) : '', runType: RUN_TYPE, date: bd.day, ...extra });
+  await db.collection('ipos_runs').add({ at, outlet: o.key, ok, error: err ? String(err).slice(0, 500) : '', runType: RUN_TYPE, date: bd.day, ...extra, log: LOGBUF.join('\n').slice(-40000) });
   const m = ok ? { lastOk: now, lastDate: bd.day, sales: extra.sales ?? null, covers: extra.covers ?? null } : { lastFail: now, lastError: String(err).slice(0, 300) };
   await db.doc('meta/ipos').set({ [o.key]: m, lastRunAt: now, lastRunType: RUN_TYPE }, { merge: true });
 }
@@ -463,7 +538,7 @@ async function backfill(browser, bd, all) {
   const days = []; for (let d = bd.first; d < bd.day; d = iso(new Date(Date.parse(d + 'T00:00:00Z') + 86400000))) days.push(d);
   log(`Backfill ${bd.first} → ${days[days.length - 1] || '-'} (${days.length} days) · ${all ? 'overwrite every day' : 'only days still empty on the board'}`);
   for (const o of OUTLETS) {
-    if (!o.user || !o.pass || !o.code) { log(`${o.key}: skipped (its GitHub secrets are not set yet)`); continue; }
+    if (!o.user || !o.pass || !o.code) { say(`${o.key}: skipped (its GitHub secrets are not set yet)`); continue; }
     const ctx = await browser.newContext({ acceptDownloads: true, viewport: { width: 1440, height: 900 }, timezoneId: 'Africa/Nairobi', locale: 'en-GB' });
     const page = await ctx.newPage(); page.setDefaultTimeout(30000);
     const rows = [];
@@ -486,9 +561,9 @@ async function backfill(browser, bd, all) {
         rows.push({ day, sales: r.sales, covers: r.covers, 'board sales': word(a), 'board covers': word(b) });
       }
       await logout(page);
-    } catch (e) { log(`${o.key}: backfill stopped: ${e.message}`); await shot(page, `${o.key}-backfill-error`); }
+    } catch (e) { say(`${o.key}: backfill stopped: ${e.message}`); await shot(page, `${o.key}-backfill-error`); }
     finally { await ctx.close().catch(() => { }); }
-    console.log(`\n================ ${o.key} · BACKFILL ================`); console.table(rows);
+    out(`\n================ ${o.key} · BACKFILL ================`); table(rows);
   }
 }
 
@@ -498,47 +573,94 @@ async function pullOutlet(browser, o, bd) {
   const page = await ctx.newPage(); page.setDefaultTimeout(30000);
   try {
     await login(page, o);
-    log(`${o.key}: pull 1 · month to date ${bd.first} → ${bd.day}`);
+    say(`${o.key}: pull 1 · month to date ${bd.first} → ${bd.day}`);
     const mtd = await runReport(page, o, bd.first, bd.day, 'mtd');
-    log(`${o.key}: pull 2 · business date ${bd.day}`);
+    say(`${o.key}: pull 2 · business date ${bd.day}`);
     const today = await runReport(page, o, bd.day, bd.day, 'day');
+    let mine = null;
+    try { mine = await upsellByWaiter(page, o, bd); } catch (e) { say(`${o.key}: upsell per waiter skipped: ${e.message}`); await shot(page, `${o.key}-upsell-error`); }
     await logout(page);
-    return { mtd, today };
+    return { mtd, today, mine };
   } catch (e) { await shot(page, `${o.key}-error`); await dumpHtml(page, `${o.key}-error`); throw e; }
   finally { await ctx.close().catch(() => { }); }
 }
+// ---- upsell per waiter: only when Mary (or the K2 Supervisor) has set an upsell with targets for today.
+//      For each waiter with a target: today's Cashier Sales Detail for their iPOS user, counting the upsell items.
+//      iPOS tags orders by the user who rang them (Waiter Wise Sales shows -N/A-), the same list the profiles use for sales.
+async function upsellByWaiter(page, o, bd) {
+  if (DRY || !db) return null;
+  const up = (await db.doc(`upsell/${o.key}_${bd.day}`).get()).data();
+  const items = up && Array.isArray(up.items) ? up.items.map(x => x && x.name).filter(Boolean) : [];
+  const pids = up && up.targets ? Object.keys(up.targets).filter(k => Number(up.targets[k]) > 0) : [];
+  if (!items.length || !pids.length) { log(`${o.key}: no upsell targets today, per-waiter pull not needed`); return null; }
+  const cfg = JSON.parse(((await db.doc('squad/config').get()).data() || {}).json || '{}');
+  const people = (cfg.people || []).filter(p => p && p.pid);
+  const { matcher } = require('./squad');
+  const low = v => String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const keys = new Map();
+  for (const p of people) for (const n of [...(p.ipos || []), p.name, p.display, String(p.name || '').split(/\s+/)[0]]) { const k = low(n); if (k && !keys.has(k)) keys.set(k, p.pid); }
+  const who = matcher(people, keys);
+  await openReport(page, o); await setDates(page, o, bd.day, bd.day); await setOutletBox(page, o);
+  const names = await userNames(page);
+  log(`${o.key}: ${names.length} names in the User list`);
+  if (!names.length) throw new Error('the User list was empty');
+  const want = new Set(pids), userOf = {};
+  for (const n of names) { const pid = who(n, o.key); if (pid && want.has(pid) && !userOf[pid]) userOf[pid] = n; }
+  const by = {}, alias = {}, missed = pids.filter(p => !userOf[p]), t0 = Date.now();
+  if (missed.length) log(`${o.key}: no iPOS user found for ${missed.join(', ')}`);
+  for (const pid of Object.keys(userOf)) {
+    if (Date.now() - t0 > 9 * 60e3) { log(`${o.key}: upsell per waiter stopped at 9 minutes`); missed.push(pid); continue; }
+    try {
+      const r = await runReport(page, o, bd.day, bd.day, 'up-' + pid, userOf[pid]);
+      const ppl = (r.waiters || []).filter(w => w && w.name);
+      if (ppl.length > 1) throw new Error(`the report holds ${ppl.length} people, so the User filter did not take`);
+      const m = {}; for (const it of items) m[it] = (r.items || []).filter(x => low(x.name) === low(it)).reduce((a, x) => a + (Number(x.qty) || 0), 0);
+      by[pid] = m;
+      if (ppl.length === 1) alias[pid] = String(ppl[0].name).trim(); // the short name iPOS uses for this person in its lists (e.g. "Jackie")
+    } catch (e) { log(`${o.key}: upsell for ${pid} not read: ${e.message}`); missed.push(pid); }
+  }
+  say(`${o.key}: upsell per waiter read for ${Object.keys(by).length} of ${pids.length}`);
+  await db.doc(`upsellby/${o.key}_${bd.day}`).set({ o: o.key, d: bd.day, items, by, missed, at: Date.now() });
+  // remember those short names, so the profiles find this person's sales even when their iPOS name was not set by hand
+  const learned = {}; for (const [pid, n] of Object.entries(alias)) if (n && !/^-*n\/?a-*$/i.test(n)) learned[low(n)] = pid;
+  if (Object.keys(learned).length) await db.doc('meta/ipos_alias').set({ [o.key]: learned }, { merge: true });
+  return by;
+}
 function show(o, bd, r, label) {
-  console.log(`\n================ ${o.key} · ${label} ================`);
-  console.log(`Total Sales: KES ${r.sales?.toLocaleString('en-US')}   Covers: ${r.covers}   Spend per cover: KES ${r.spc ? Math.round(r.spc).toLocaleString('en-US') : '—'}`);
-  console.table(r.waiters.slice().sort((a, b) => b.sales - a.sales).map((w, i) => ({ rank: i + 1, waiter: w.name, sales: w.sales, covers: w.covers, 'spend/cover': w.spc ? Math.round(w.spc) : null })));
-  if (r.frontOffice) console.log(`FrontOffice (not ranked): sales ${r.frontOffice.sales} · covers ${r.frontOffice.covers}`);
-  if (r.notAssigned) console.log(`No waiter on the order (-N/A-, not ranked): sales ${r.notAssigned.sales} · covers ${r.notAssigned.covers}`);
-  if (r.source) console.log(`Per-person list from: ${r.source}`);
+  out(`\n================ ${o.key} · ${label} ================`);
+  out(`Total Sales: KES ${r.sales?.toLocaleString('en-US')}   Covers: ${r.covers}   Spend per cover: KES ${r.spc ? Math.round(r.spc).toLocaleString('en-US') : '—'}`);
+  table(r.waiters.slice().sort((a, b) => b.sales - a.sales).map((w, i) => ({ rank: i + 1, waiter: w.name, sales: w.sales, covers: w.covers, 'spend/cover': w.spc ? Math.round(w.spc) : null })));
+  if (r.frontOffice) out(`FrontOffice (not ranked): sales ${r.frontOffice.sales} · covers ${r.frontOffice.covers}`);
+  if (r.notAssigned) out(`No waiter on the order (-N/A-, not ranked): sales ${r.notAssigned.sales} · covers ${r.notAssigned.covers}`);
+  if (r.source) out(`Per-person list from: ${r.source}`);
 }
 (async () => {
   const bd = businessDay();
-  log(`Nairobi time ${bd.nairobi} · business date ${bd.day}${bd.closed ? ' (final run for that day: closed)' : ''} · run type ${RUN_TYPE}${DRY ? ' · TEST ONLY: nothing is written to Firebase' : ''}`);
+  say(`Nairobi time ${bd.nairobi} · business date ${bd.day}${bd.closed ? ' (final run for that day: closed)' : ''} · run type ${RUN_TYPE}${DRY ? ' · TEST ONLY: nothing is written to Firebase' : ''}`);
   if (!OUTLETS.length) throw new Error('No outlet selected');
   fire();
   const browser = await chromium.launch({ headless: true });
   if (/^backfill/i.test(RUN_TYPE)) { await backfill(browser, bd, /all/i.test(RUN_TYPE)); await browser.close(); return; }
   let failures = 0;
   for (const o of OUTLETS) {
-    if (!o.user || !o.pass || !o.code) { log(`${o.key}: skipped (its GitHub secrets are not set yet)`); continue; }
+    if (!o.user || !o.pass || !o.code) { say(`${o.key}: skipped (its GitHub secrets are not set yet)`); continue; }
     let res = null, err = null; const t0 = Date.now();
     for (let attempt = 1; attempt <= 2 && !res; attempt++) {
       try { res = await pullOutlet(browser, o, bd); }
-      catch (e) { err = e; log(`${o.key}: attempt ${attempt} failed: ${e.message}`); reportUrl = ''; if (attempt === 1) { log(`${o.key}: retrying once…`); await sleep(5000); } }
+      catch (e) { err = e; say(`${o.key}: attempt ${attempt} failed: ${e.message}`); reportUrl = ''; if (attempt === 1) { say(`${o.key}: retrying once…`); await sleep(5000); } }
     }
     try {
       if (res) {
         show(o, bd, res.mtd, `MONTH TO DATE ${bd.first} → ${bd.day}`); show(o, bd, res.today, `BUSINESS DATE ${bd.day}`);
         if (!DRY) { await save(o, bd, res.mtd, res.today); await record(o, bd, true, '', { sales: res.today.sales, covers: res.today.covers, mtdSales: res.mtd.sales, ms: Date.now() - t0 }); }
-        log(`${o.key}: done`);
-      } else { failures++; await record(o, bd, false, err && err.message, { ms: Date.now() - t0 }); log(`${o.key}: FAILED twice, last good figures kept`); }
-    } catch (e) { failures++; log(`${o.key}: could not save to Firebase: ${e.message}`); }
+        say(`${o.key}: done`);
+      } else { failures++; await record(o, bd, false, err && err.message, { ms: Date.now() - t0 }); say(`${o.key}: FAILED twice, last good figures kept`); }
+    } catch (e) { failures++; say(`${o.key}: could not save to Firebase: ${e.message}`); }
     reportUrl = '';
   }
   await browser.close();
+  // staff profiles: every waiter's own page, worked out from what is now in Firebase (both outlets, whichever pulled)
+  if (!DRY) { try { await require('./squad').run(db, admin, bd, log); } catch (e) { say('profiles: could not update: ' + e.message); } }
   if (failures) process.exitCode = 1;
-})().catch(e => { console.error('Sync stopped:', e.message); process.exitCode = 1; });
+})().catch(e => { console.error('Sync stopped:', e.message); process.exitCode = 1; })
+  .finally(() => { try { fs.mkdirSync(DEBUG_DIR, { recursive: true }); fs.writeFileSync(path.join(DEBUG_DIR, 'log.txt'), LOGBUF.join('\n')); } catch (e) { } });
