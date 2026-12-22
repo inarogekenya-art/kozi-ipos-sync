@@ -1,1 +1,80 @@
-firebase deploy --project kozi-fb
+name: iPOS247 sync
+
+on:
+  schedule:            # Nairobi time = UTC + 3 (GitHub may start a few minutes late)
+    - cron: '0 4 * * *'    # 07:00
+    - cron: '0 6 * * *'    # 09:00
+    - cron: '0 9 * * *'    # 12:00 noon
+    - cron: '0 12 * * *'   # 15:00
+    - cron: '0 16 * * *'   # 19:00
+    - cron: '0 18 * * *'   # 21:00
+    - cron: '0 21 * * *'   # 00:00 midnight
+    - cron: '0 0 * * *'    # 03:00 (final figure for the previous day: "closed")
+  workflow_dispatch:   # "Get live figures" on the board, or "Run workflow" here
+    inputs:
+      run_type:
+        description: 'scheduled or manual'
+        default: 'manual'
+      outlet:
+        description: 'Which outlet'
+        type: choice
+        options: [both, JKIA, WILSON]
+        default: both
+      dry_run:
+        description: 'Test only: read iPOS, write nothing to Firebase (tick debug too to see the figures)'
+        type: boolean
+        default: false
+      debug:
+        description: 'Full log with names and figures, plus screenshots (visible to anyone if this repository is public)'
+        type: boolean
+        default: false
+
+concurrency:
+  group: ipos-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install
+        run: npm install --no-audit --no-fund
+      - name: Cache the browser
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-1.48.2
+      - name: Install the browser
+        run: npx playwright install --with-deps chromium
+      - name: Pull iPOS247 into the board
+        run: node sync.js
+        env:
+          RUN_TYPE: ${{ github.event_name == 'schedule' && 'scheduled' || inputs.run_type }}
+          ONLY_OUTLET: ${{ inputs.outlet || 'both' }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+          QUIET: ${{ inputs.debug && '0' || '1' }}
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          IPOS_JKIA_USER: ${{ secrets.IPOS_JKIA_USER }}
+          IPOS_JKIA_PASS: ${{ secrets.IPOS_JKIA_PASS }}
+          IPOS_JKIA_CODE: ${{ secrets.IPOS_JKIA_CODE }}
+          IPOS_WILSON_USER: ${{ secrets.IPOS_WILSON_USER }}
+          IPOS_WILSON_PASS: ${{ secrets.IPOS_WILSON_PASS }}
+          IPOS_WILSON_CODE: ${{ secrets.IPOS_WILSON_CODE }}
+          IPOS_JKIA_OUTLET: ${{ vars.IPOS_JKIA_OUTLET }}
+          IPOS_WILSON_OUTLET: ${{ vars.IPOS_WILSON_OUTLET }}
+          IPOS_JKIA_TERMINAL: ${{ vars.IPOS_JKIA_TERMINAL }}
+          IPOS_WILSON_TERMINAL: ${{ vars.IPOS_WILSON_TERMINAL }}
+          IPOS_DATE_FORMAT: ${{ vars.IPOS_DATE_FORMAT }}
+          IPOS_COVERS_HEADER: ${{ vars.IPOS_COVERS_HEADER }}
+      - name: Keep screenshots and the Excel files (3 days) for checking · only when "debug" was ticked
+        if: always() && inputs.debug
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipos-debug-${{ github.run_number }}
+          path: debug/
+          retention-days: 3
