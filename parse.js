@@ -49,8 +49,12 @@ function parseRows(rows, log = () => { }) {
   // ---- Waiter Wise Sales: covers = its Total line. In the real export the sections have no column headings:
   //      each line is  name | count | amount  and the section ends at the next title line.
   const wsec = section(rows, /waiter\s*wise\s*sales/i, log);
-  if (!wsec) throw new Error('Could not find the "Waiter Wise Sales" section (is it ticked in the report options?)');
-  if (!wsec.total) throw new Error('Could not find the Total line at the end of "Waiter Wise Sales"');
+  if (!wsec || !wsec.total) {
+    // no sales yet in the business day (e.g. Wilson early morning): iPOS leaves the section out, so it is zero, not an error
+    if (!out.sales) { out.sales = 0; out.covers = 0; out.spc = null; out.empty = true; out.source = 'none'; out.items = []; out.notes.push('No sales yet in this business day, so no Waiter Wise Sales section: counted as 0'); return out; }
+    if (!wsec) throw new Error('Could not find the "Waiter Wise Sales" section (is it ticked in the report options?)');
+    throw new Error('Could not find the Total line at the end of "Waiter Wise Sales"');
+  }
   out.covers = wsec.total.count; out.notes.push(`Waiter Wise Sales Total: covers ${wsec.total.count}, sales ${wsec.total.amount}`);
   // the people: Waiter Wise Sales, or User Wise Sales when every waiter line is "-N/A-" (orders not tagged with a waiter)
   const real = l => !/^-?\s*n\/?a\s*-?$/i.test(l.name);
