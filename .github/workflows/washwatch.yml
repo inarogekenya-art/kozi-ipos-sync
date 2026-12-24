@@ -19,7 +19,7 @@ jobs:
         with:
           node-version: 20
       - name: Install
-        run: npm install --no-audit --no-fund --omit=optional firebase-admin@12.7.0
+        run: npm install --no-audit --no-fund
       - name: Check the washrooms and tell the supervisors
         run: node washwatch.js
         env:
