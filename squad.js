@@ -170,10 +170,68 @@ async function run(db, admin, bd, log = console.log) {
   if (targetsOn) for (const p of people) for (const d in dayRec[p.pid]) if (d !== day && hitOn(p.pid, d)) { const x = P0(p.pid); x.hit++; x.month += 30; }
   if (targetsOn) for (const p of people) if (todayHit[p.pid]) { const x = P0(p.pid); x.hit++; x.month += 30; }
   if (targetsOn) for (const h of hypes) { const ok = h.d === day ? todayHit[h.to] : hitOn(h.to, h.d); if (ok && P.has(h.from) && P.has(h.to)) { P0(h.from).hype++; P0(h.from).month += 15; P0(h.to).hype++; P0(h.to).month += 15; } }
+  // ---- cooks and stewards: points for doing the job (kozi-cook.js / kitchen QR / washroom QR), at most 30 a day each, like a waiter's target hit
+  // cooks: +10 production sheet, +10 mise en place check (sending it, or being named responsible), +10 expiry check
+  // stewards: 20 a shift for every washroom check of the shift on time (day 7am-7pm hourly, night 7pm-7am every 2 hours), less if late or missed
+  const job = {}; const J = (pid, d, k, v) => { if (!pid || !P.has(pid) || !d || d < m0 || d > day || d.slice(0, 7) !== month) return; const x = (job[pid] = job[pid] || {}); const y = (x[d] = x[d] || {}); y[k] = Math.max(y[k] || 0, 0) + v; };
+  const hourOf = ms => new Date(ms + NBO).getUTCHours() + new Date(ms + NBO).getUTCMinutes() / 60, bdOf = ms => { const t = new Date(ms + NBO); if (t.getUTCHours() < 6) t.setUTCDate(t.getUTCDate() - 1); return isoOf(t); };
+  const leadDay = {};
+  try {
+    const kq = await db.collection('kcheck').where('d', '>=', m0).get();
+    kq.docs.forEach(s => { const c = s.data(); if (!c || c.status === 'rejected') return; const k = c.kind === 'expiry' ? 'exp' : 'mise';
+      if (c.kind === 'mise' && c.status === 'verified' && c.at && hourOf(c.at) < 11 && c.vat && bdOf(c.vat) === c.d) (leadDay[c.o + '|' + c.d] = leadDay[c.o + '|' + c.d] || {}).mise = true;
+      if (c.by) J(c.by, c.d, k, 10);
+      if (c.kind === 'mise') [...new Set((c.items || []).map(i => i && i.who).filter(Boolean))].forEach(w => { if (w !== c.by) J(w, c.d, 'mise', 10); }); });
+  } catch (e) { console.warn('kcheck points', e.message); }
+  const prodDocs = [], miseLogs = [], kcDocs = [];
+  try {
+    const pq = await db.collection('production').where('date', '>=', m0).get();
+    pq.docs.forEach(s => { const c = s.data(); if (!c) return; prodDocs.push(c); if (c.byPid) J(c.byPid, c.date, 'prod', 10); }); // +10 every sheet, any time
+  } catch (e) { console.warn('production points', e.message); }
+  try { // cooks' own mise en place logs (kozi-kitchen.js): +10 every log, any time
+    const mq = await db.collection('kmise').where('d', '>=', m0).get();
+    mq.docs.forEach(s => { const c = s.data(); if (!c) return; miseLogs.push(c); if (c.byPid && c.status !== 'declined') J(c.byPid, c.d, 'mise', 10); });
+  } catch (e) { console.warn('kmise points', e.message); }
+  try { // stewards' kitchen assist: +5 each once the kitchen confirms (first 3 a day) or Manuel approves (extras)
+    const aq = await db.collection('kassist').where('d', '>=', m0).get();
+    aq.docs.forEach(s => { const c = s.data(); if (c && c.pid && (c.status === 'ok' || c.status === 'xok')) J(c.pid, c.d, 'assist', 5); });
+  } catch (e) { console.warn('kassist points', e.message); }
+  // leaders (head chef, kitchen checker, the outlet's supervisor): +10 a day when the kitchen's mise en place and production were both
+  // done before service (11am) and verified the same day
+  const LEADS = {}; for (const p of people) if (p.team === 'kitchen' && p.lead) (LEADS[p.outlet] = LEADS[p.outlet] || []).push(p.pid);
+  const SUPV = { JKIA: 'mary', WILSON: 'wsup' }, supPts = { mary: {}, wsup: {} };
+  for (const c of prodDocs) if (c.o && c.at && hourOf(c.at) < 11 && c.vat && bdOf(c.vat) === c.date) (leadDay[c.o + '|' + c.date] = leadDay[c.o + '|' + c.date] || {}).prod = true;
+  for (const c of miseLogs) if (c.o && c.at && hourOf(c.at) < 11 && c.vat && bdOf(c.vat) === c.d) (leadDay[c.o + '|' + c.d] = leadDay[c.o + '|' + c.d] || {}).mise = true;
+  for (const k in leadDay) { const [o, d] = k.split('|'); if (!leadDay[k].prod || !leadDay[k].mise) continue; (LEADS[o] || []).forEach(pid => J(pid, d, 'lead', 10)); if (SUPV[o] && d >= m0 && d <= day && d.slice(0, 7) === month) supPts[SUPV[o]][d] = 10; }
+  // good food from a guest (food 3 or 4 of 4) while the kitchen is on shift: +10 to every cook on that shift
+  const fires = {}; // o|d -> count, for the 🔥🔥🔥 "kitchen's on fire" line
+  for (const r of reviews) {
+    if (!(Number(r.f) >= 3) || !r.o) continue; const o = String(r.o).toUpperCase();
+    let hit = '';
+    for (const p of people) {
+      if (p.team !== 'kitchen' || p.outlet !== o) continue;
+      for (const dd of [r.d, addDays(r.d, -1)]) { const c = code(p.pid, dd), a = START[c], b = END[c]; if (a == null) continue; const h = dd === r.d ? r.h : r.h + 24; if (h >= a && h < b) { J(p.pid, dd, 'food', 10); hit = dd; break; } }
+    }
+    if (hit) fires[o + '|' + hit] = (fires[o + '|' + hit] || 0) + 1;
+  }
+  try {
+    const wq = await db.collection('wash').where('d', '>=', m0).get();
+    const DUE = { day: 12 * 2, night: 6 * 2 }, sh = {}; // slots x 2 washrooms
+    wq.docs.forEach(s => { const c = s.data(); if (!c || !c.by) return; const late = Number(c.late) || 0, v = late <= 15 ? 1 : late <= 30 ? 0.5 : 0; const k = c.by + '|' + c.d + '|' + (Number(c.h) >= 19 ? 'night' : 'day'); sh[k] = (sh[k] || 0) + v; });
+    for (const k in sh) { const [pid, d, s] = k.split('|'); const v = Math.min(20, Math.round(20 * sh[k] / DUE[s])); if (v) J(pid, d, 'wash', v); }
+  } catch (e) { console.warn('wash points', e.message); }
+  for (const pid in job) for (const d in job[pid]) {
+    // kitchen jobs: +10 each sheet / mise log / expiry check, up to 50 a day; leaders +10; good food +10 a review (up to 50); assist +5 each (up to 30)
+    const y = job[pid][d], kit = Math.min(50, (y.prod || 0) + (y.mise || 0) + (y.exp || 0)), wash = Math.min(40, Math.round(y.wash || 0));
+    const lead = Math.min(10, y.lead || 0), food = Math.min(50, y.food || 0), assist = Math.min(30, y.assist || 0);
+    const add = kit + wash + lead + food + assist; if (!add) continue; const x = P0(pid); x.month += add;
+    if (kit) x.kjob = (x.kjob || 0) + Math.round(kit / 10); if (wash) x.wash = (x.wash || 0) + wash;
+    if (lead) x.klead = (x.klead || 0) + 1; if (food) x.kfood = (x.kfood || 0) + food / 10; if (assist) x.kassist = (x.kassist || 0) + assist / 5;
+  }
   const prize = (cfg.prize || {})[month] || '';
   const pboard = {};
   for (const o of OUTS) {
-    const here = people.filter(p => (p.outlet === o || p.both) && !p.hidden && (p.team === 'waiter' || p.team === 'kitchen'));
+    const here = people.filter(p => (p.outlet === o || p.both) && !p.hidden && (p.team === 'waiter' || p.team === 'kitchen' || p.team === 'steward'));
     pboard[o] = here.map(p => ({ pid: p.pid, name: p.display, pts: (pts[p.pid] || {}).month || 0 })).sort((a, b) => b.pts - a.pts || a.name.localeCompare(b.name));
     await db.doc(`opoints/${o}_${month}`).set({ o, month, board: pboard[o], prize, at: Date.now() });
   }
@@ -217,7 +275,7 @@ async function run(db, admin, bd, log = console.log) {
     const tg = target(o), rest = num((needs[o] || {}).rest);
     const pp = pts[p.pid] || { month: 0, rev: 0, hit: 0, hype: 0, cover: 0 };
     const rank = (pboard[o] || []).findIndex(x => x.pid === p.pid) + 1;
-    const how = []; if (pp.rev) how.push({ n: pp.rev, what: 'good review' }); if (pp.hit) how.push({ n: pp.hit, what: 'target hit' }); if (pp.hype) how.push({ n: pp.hype, what: 'hype' }); if (pp.cover) how.push({ n: pp.cover, what: 'cover day' });
+    const how = []; if (pp.rev) how.push({ n: pp.rev, what: 'good review' }); if (pp.hit) how.push({ n: pp.hit, what: 'target hit' }); if (pp.hype) how.push({ n: pp.hype, what: 'hype' }); if (pp.cover) how.push({ n: pp.cover, what: 'cover day' }); if (pp.kjob) how.push({ n: pp.kjob, what: 'kitchen job' }); if (pp.wash) how.push({ n: pp.wash, what: 'washroom point' }); if (pp.kfood) how.push({ n: pp.kfood, what: 'good food' }); if (pp.klead) how.push({ n: pp.klead, what: 'kitchen ready on time' }); if (pp.kassist) how.push({ n: pp.kassist, what: 'kitchen assist' });
     const squad = WORK.has(T.code) ? squads[o + '_' + T.code] || null : null;
     const up = upsell[o];
     const rotaOut = {}; for (let i = -1; i <= 21; i++) { const d = addDays(day, i), c = code(p.pid, d); if (c) rotaOut[d] = c; }
@@ -226,7 +284,7 @@ async function run(db, admin, bd, log = console.log) {
     const view = {
       pid: p.pid, name: p.display, outlet: home, both: !!p.both, day, asAt, asAtOk: !(failAt(o) > okAt(o)), status: bd.closed ? 'closed' : 'live',
       today: T, yesterday: Y, mtd: M, byOutlet, monthNeeds: num((needs[o] || {}).month), pcTarget: tg, pcReached: targetsOn && rest != null && rest <= 0, targetsOn,
-      board, topTeam: topTeam[o] || '', points: { month: pp.month, rank: rank || null, how }, prize, squad, rota: rotaOut, upsellMine: upMine, at: Date.now(),
+      board, topTeam: topTeam[o] || '', points: { month: pp.month, rank: rank || null, how }, prize, squad, rota: rotaOut, upsellMine: upMine, fire: p.team === 'kitchen' ? (fires[home + '|' + day] || 0) : 0, at: Date.now(),
     };
     await db.doc('wview/' + p.pid).set(view);
     const mi = (missing[o] && missing[o].items) || [];
@@ -239,6 +297,8 @@ async function run(db, admin, bd, log = console.log) {
     });
     n++;
   }
+  // supervisors: their "kitchen ready on time" days (Mary at JKIA, the K2 supervisor at Wilson)
+  for (const s in supPts) { const days = Object.keys(supPts[s]).sort(); try { await db.doc('leadpts/' + s).set({ month, days, pts: days.length * 10, fire: fires[(s === 'mary' ? 'JKIA' : 'WILSON') + '|' + day] || 0, at: Date.now() }); } catch (e) { console.warn('leadpts', e.message); } }
   log(`profiles: ${n} profile(s) updated for ${day}`);
 }
 
