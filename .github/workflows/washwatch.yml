@@ -1,0 +1,26 @@
+name: Washroom watch
+
+on:
+  schedule:            # every hour at :35 (Nairobi = UTC + 3). GitHub may start a few minutes late.
+    - cron: '35 * * * *'
+  workflow_dispatch:   # "Run workflow" here to test it
+
+concurrency:
+  group: washwatch
+  cancel-in-progress: true
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install
+        run: npm install --no-audit --no-fund --omit=optional firebase-admin@12.7.0
+      - name: Check the washrooms and tell the supervisors
+        run: node washwatch.js
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
