@@ -109,7 +109,16 @@ async function run(db, now = Date.now(), log = console.log) {
       briefs[o] = { due, done, missH };
     }
   }
+  // the morning brief waits for the day close in iPOS (Manuel, 27 Dec): iPOS stays on yesterday's business date until the team
+  // closes the day, and every iPOS run records the date it saw (meta/ipos posDate). No date recorded yet = the old way (after 7am).
+  let meta = {}; try { const s = await db.doc('meta/ipos').get(); meta = s.exists ? s.data() : {}; } catch (e) { }
   if (hourNbo >= 7) for (const o of OUTS) {
+    const pd = meta[o] && meta[o].posDate;
+    if (pd && pd <= yd && pd >= addDays(yd, -3)) { // a date far back is more likely a form default than an open day, so it never blocks
+      log(`${o} brief: waiting for the day close in iPOS (iPOS still on ${pd})`);
+      if (hourNbo >= 8) await send(`close_${o}_${d}`, [SUP[o]], '⏳ Day close', `Yesterday (${nice(yd)}) isn't closed in iPOS yet. Please do the day close; your morning brief comes after the next iPOS update once it's closed.`, { pop: true, emoji: '⏳', title: 'Day close still open', when: nice(d), ok: 'On it' });
+      continue;
+    }
     try { await brief(db, o, d, yd, people, rota, briefs[o] || null, send, now); } catch (e) { log(o + ' brief: ' + e.message); }
   }
   log('washwatch: ' + (sent.length ? sent.length + ' message(s): ' + sent.join(', ') : 'nothing new'));

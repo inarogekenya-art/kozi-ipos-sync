@@ -26,6 +26,12 @@ const OUTLETS = [
 const NBO = 3 * 3600e3;
 const nbo = ms => new Date(ms + NBO);
 const iso = d => d.toISOString().slice(0, 10);
+// the clock's business day, moved back to iPOS's day when the team has not done the day close yet (one day back at most)
+function followPos(bd, pos) {
+  if (!pos || pos >= bd.day) return bd;
+  const prev = iso(new Date(Date.parse(bd.day + 'T00:00:00Z') - 864e5)); if (pos !== prev) return bd;
+  return { ...bd, day: pos, first: pos.slice(0, 8) + '01', month: pos.slice(0, 7), closed: false, followed: true };
+}
 function businessDay(now = Date.now()) {
   const n = nbo(now), early = n.getUTCHours() < 6;
   const d = early ? nbo(now - 864e5) : n;
@@ -314,6 +320,14 @@ const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 
 // iPOS shows dates in the outlet's own format: JKIA 01/Dec/2026, Wilson 18-12-2026. Work out which, per page.
 const DATE_FORMS = [['dd/MMM/yyyy', '^\\d{1,2}/[A-Za-z]{3}/\\d{4}$'], ['dd-MMM-yyyy', '^\\d{1,2}-[A-Za-z]{3}-\\d{4}$'], ['dd-MM-yyyy', '^\\d{1,2}-\\d{1,2}-\\d{4}$'], ['dd/MM/yyyy', '^\\d{1,2}/\\d{1,2}/\\d{4}$'], ['yyyy-MM-dd', '^\\d{4}-\\d{2}-\\d{2}$']];
 let pageDateFmt = 'dd/MMM/yyyy';
+const POSDATE = {}; // outlet -> the business date iPOS is on (ISO)
+function isoFromPage(t, f) { // '27/Dec/2026' in format f -> '2026-12-27'
+  const MON = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+  const p = String(t).split(/[\/\-. ]/), k = f.split(/[\/\-. ]/); if (p.length !== 3 || k.length !== 3) return null;
+  let y, m, d; k.forEach((x, i) => { if (x === 'yyyy') y = +p[i]; else if (x === 'MMM') m = MON.indexOf(p[i].slice(0, 3).toLowerCase()) + 1; else if (x === 'MM') m = +p[i]; else if (x === 'dd') d = +p[i]; });
+  if (!(y > 2000 && m >= 1 && m <= 12 && d >= 1 && d <= 31)) return null;
+  return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+}
 async function dateButtons(page) {
   const res = await page.evaluate(forms => {
     const btns = [...document.querySelectorAll('button')].filter(b => b.getBoundingClientRect().height > 0);
@@ -364,6 +378,9 @@ async function pickDate(page, btn, isoDay, which) {
 async function setDates(page, o, from, to) {
   let b = await dateButtons(page);
   for (let i = 0; i < 15 && !b; i++) { await sleep(2000); b = await dateButtons(page); } // slow outlets: wait up to ~30 s for the form to draw
+  // iPOS opens the form on its own business date. It stays on yesterday until the team does the day close, so this tells us
+  // whether yesterday is closed (Manuel, 27 Dec: the supervisor's morning brief waits for the day close).
+  if (b && !POSDATE[o.key]) { try { const t = (await b[1].innerText()).trim(); const iso = isoFromPage(t, pageDateFmt); if (iso) { POSDATE[o.key] = iso; log(`  iPOS business date (as the form opens): ${iso}`); } } catch (e) { } }
   if (!b) {
     const seen = await page.evaluate(() => [...document.querySelectorAll('button, input, span')].map(e => (e.value || e.innerText || '').trim()).filter(t => /\d{1,4}[\/\-. ]\w{1,3}[\/\-. ]\d{2,4}/.test(t)).slice(0, 8)).catch(() => []);
     log('  date-like text on the page: ' + (seen.length ? seen.join(' | ') : 'none'));
@@ -523,8 +540,8 @@ async function save(o, bd, mtd, today, hours) {
   const pick = r => ({ sales: r.sales, covers: r.covers, spc: r.spc, waiters: r.waiters, frontOffice: r.frontOffice || null, notAssigned: r.notAssigned || null, source: r.source || '' });
   const items = Array.isArray(today.items) ? today.items.slice(0, 800) : [];
   const hr = h => h ? { hours: h.hours, meals: h.meals } : {};
-  await db.doc(`ipos/${o.key}_MTD_${bd.month}`).set({ outlet: o.key, kind: 'mtd', month: bd.month, from: bd.first, to: bd.day, ...pick(mtd), ...hr(hours && hours.mtd), pulledAt: at, runType: RUN_TYPE, status: bd.closed ? 'closed' : 'live' });
-  await db.doc(`ipos/${o.key}_${bd.day}`).set({ outlet: o.key, kind: 'day', month: bd.month, date: bd.day, ...pick(today), ...hr(hours && hours.day), items, pulledAt: at, runType: RUN_TYPE, status: bd.closed ? 'closed' : 'live' });
+  await db.doc(`ipos/${o.key}_MTD_${bd.month}`).set({ outlet: o.key, kind: 'mtd', month: bd.month, from: bd.first, to: bd.day, ...pick(mtd), ...hr(hours && hours.mtd), pulledAt: at, runType: RUN_TYPE, status: bd.closed ? 'closed' : 'live' }, hours ? {} : { merge: true }); // the final pull after a day close keeps that day's hours
+  await db.doc(`ipos/${o.key}_${bd.day}`).set({ outlet: o.key, kind: 'day', month: bd.month, date: bd.day, ...pick(today), ...hr(hours && hours.day), items, pulledAt: at, runType: RUN_TYPE, status: bd.closed ? 'closed' : 'live' }, hours ? {} : { merge: true }); // the final pull after a day close keeps that day's hours
   // the item names seen on the till (for the upsell drop-down)
   try {
     const ref = db.doc(`ipos_items/${o.key}`), cur = await ref.get();
@@ -543,6 +560,8 @@ async function record(o, bd, ok, err, extra = {}) {
   const at = admin.firestore.FieldValue.serverTimestamp(), now = admin.firestore.Timestamp.now();
   await db.collection('ipos_runs').add({ at, outlet: o.key, ok, error: err ? String(err).slice(0, 500) : '', runType: RUN_TYPE, date: bd.day, ...extra, log: LOGBUF.join('\n').slice(-40000) });
   const m = ok ? { lastOk: now, lastDate: bd.day, sales: extra.sales ?? null, covers: extra.covers ?? null } : { lastFail: now, lastError: String(err).slice(0, 300) };
+  if (POSDATE[o.key]) { m.posDate = POSDATE[o.key]; m.posDateAt = now; } // the iPOS business date seen this run (day close)
+  if (ok) m.followed = !!bd.followed; // true = the day was still open in iPOS, so it needs one last pull once it closes
   await db.doc('meta/ipos').set({ [o.key]: m, lastRunAt: now, lastRunType: RUN_TYPE }, { merge: true });
 }
 
@@ -583,11 +602,22 @@ async function backfill(browser, bd, all) {
 }
 
 // ---------------------------------------------------------------- main
-async function pullOutlet(browser, o, bd) {
+async function pullOutlet(browser, o, bd, catchUp) {
   const ctx = await browser.newContext({ acceptDownloads: true, viewport: { width: 1440, height: 900 }, timezoneId: 'Africa/Nairobi', locale: 'en-GB' });
   const page = await ctx.newPage(); page.setDefaultTimeout(30000);
   try {
     await login(page, o);
+    // follow iPOS's own business date (Manuel, 27 Dec): until the team does the day close, iPOS stays on yesterday, so after 6am
+    // the figures keep going to yesterday until the close, instead of moving to the new day by the clock
+    try { await openReport(page, o); const b = await dateButtons(page); if (b) { const t = (await b[1].innerText()).trim(), iso = isoFromPage(t, pageDateFmt); if (iso) { POSDATE[o.key] = iso; log(`  iPOS business date (as the form opens): ${iso}`); } } } catch (e) { log('  iPOS business date not read: ' + e.message); }
+    bd = followPos(bd, POSDATE[o.key]); if (bd.followed) say(`${o.key}: iPOS has not closed ${bd.day} yet, so the figures still go to ${bd.day}`);
+    // the day the team just closed: one last pull of it, so sales rung after the last run and before the close are not lost
+    let last = null;
+    if (catchUp && !bd.followed && catchUp < bd.day) {
+      const cb = { day: catchUp, first: catchUp.slice(0, 8) + '01', month: catchUp.slice(0, 7), closed: true, nairobi: bd.nairobi };
+      try { say(`${o.key}: ${catchUp} is now closed in iPOS · final pull`); last = { bd: cb, mtd: await runReport(page, o, cb.first, cb.day, 'mtd-last'), today: await runReport(page, o, cb.day, cb.day, 'day-last') }; }
+      catch (e) { say(`${o.key}: final pull of ${catchUp} skipped: ${e.message}`); }
+    }
     say(`${o.key}: pull 1 · month to date ${bd.first} → ${bd.day}`);
     const mtd = await runReport(page, o, bd.first, bd.day, 'mtd');
     say(`${o.key}: pull 2 · business date ${bd.day}`);
@@ -599,7 +629,7 @@ async function pullOutlet(browser, o, bd) {
     let mine = null;
     try { mine = await upsellByWaiter(page, o, bd); } catch (e) { say(`${o.key}: upsell per waiter skipped: ${e.message}`); await shot(page, `${o.key}-upsell-error`); }
     await logout(page);
-    return { mtd, today, mine, hours };
+    return { mtd, today, mine, hours, bd, last };
   } catch (e) { await shot(page, `${o.key}-error`); await dumpHtml(page, `${o.key}-error`); throw e; }
   finally { await ctx.close().catch(() => { }); }
 }
@@ -660,18 +690,21 @@ function show(o, bd, r, label) {
   fire();
   const browser = await chromium.launch({ headless: true });
   if (/^backfill/i.test(RUN_TYPE)) { await backfill(browser, bd, /all/i.test(RUN_TYPE)); await browser.close(); return; }
-  let failures = 0;
+  let failures = 0, squadBd = null, meta0 = {};
+  if (!DRY) { try { const s = await db.doc('meta/ipos').get(); meta0 = s.exists ? s.data() : {}; } catch (e) { } }
   for (const o of OUTLETS) {
     if (!o.user || !o.pass || !o.code) { say(`${o.key}: skipped (its GitHub secrets are not set yet)`); continue; }
     let res = null, err = null; const t0 = Date.now();
     for (let attempt = 1; attempt <= 2 && !res; attempt++) {
-      try { res = await pullOutlet(browser, o, bd); }
+      try { const m0 = meta0[o.key] || {}; res = await pullOutlet(browser, o, bd, m0.followed ? m0.lastDate : null); }
       catch (e) { err = e; say(`${o.key}: attempt ${attempt} failed: ${e.message}`); reportUrl = ''; if (attempt === 1) { say(`${o.key}: retrying once…`); await sleep(5000); } }
     }
     try {
       if (res) {
-        show(o, bd, res.mtd, `MONTH TO DATE ${bd.first} → ${bd.day}`); show(o, bd, res.today, `BUSINESS DATE ${bd.day}`);
-        if (!DRY) { await save(o, bd, res.mtd, res.today, res.hours); await record(o, bd, true, '', { sales: res.today.sales, covers: res.today.covers, mtdSales: res.mtd.sales, ms: Date.now() - t0 }); }
+        const ob = res.bd || bd; if (ob.followed && (!squadBd || ob.day < squadBd.day)) squadBd = ob;
+        if (res.last && !DRY) { show(o, res.last.bd, res.last.today, `FINAL ${res.last.bd.day}`); await save(o, res.last.bd, res.last.mtd, res.last.today, null); }
+        show(o, ob, res.mtd, `MONTH TO DATE ${ob.first} → ${ob.day}`); show(o, ob, res.today, `BUSINESS DATE ${ob.day}`);
+        if (!DRY) { await save(o, ob, res.mtd, res.today, res.hours); await record(o, ob, true, '', { sales: res.today.sales, covers: res.today.covers, mtdSales: res.mtd.sales, ms: Date.now() - t0 }); }
         say(`${o.key}: done`);
       } else { failures++; await record(o, bd, false, err && err.message, { ms: Date.now() - t0 }); say(`${o.key}: FAILED twice, last good figures kept`); }
     } catch (e) { failures++; say(`${o.key}: could not save to Firebase: ${e.message}`); }
@@ -679,7 +712,7 @@ function show(o, bd, r, label) {
   }
   await browser.close();
   // staff profiles: every waiter's own page, worked out from what is now in Firebase (both outlets, whichever pulled)
-  if (!DRY) { try { await require('./squad').run(db, admin, bd, log); } catch (e) { say('profiles: could not update: ' + e.message); } }
+  if (!DRY) { try { await require('./squad').run(db, admin, squadBd || bd, log); } catch (e) { say('profiles: could not update: ' + e.message); } }
   if (failures) process.exitCode = 1;
 })().catch(e => { console.error('Sync stopped:', e.message); process.exitCode = 1; })
   .finally(() => { try { fs.mkdirSync(DEBUG_DIR, { recursive: true }); fs.writeFileSync(path.join(DEBUG_DIR, 'log.txt'), LOGBUF.join('\n')); } catch (e) { } });
